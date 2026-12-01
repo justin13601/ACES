@@ -179,6 +179,43 @@ shape: (2, 8)
 └────────────┴────────────┴───────┴────────────┴────────────┴────────────┴────────────┴────────────┘
 ```
 
+### Window Stats
+
+The output above keeps only the columns of the labels for MEDS. To also save the start, end, and predicate counts of every window of every trigger event, pass `window_stats_dir`. This works for every data standard:
+
+```bash
+aces-cli cohort_name="readmission" cohort_dir="sample_configs/" data.standard=meds data.path="sample_data/meds_sample/train/0.parquet" window_stats_dir="window_stats/" window_stats_format=long
+```
+
+`window_stats_format=wide` (the default) saves one row per trigger event, with one struct column per node of the window tree, as `query` returns it. `window_stats_format=long` saves one row per trigger event and node instead:
+
+| column                                  | meaning                                                                                     |
+| --------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `subject_id`, `prediction_time`, ...    | the trigger event's key and labels, as in the main output (repeated on each of its rows)    |
+| `trigger`                               | the time of the trigger event                                                               |
+| `node`                                  | the node of the window tree, e.g. `gap.end`                                                 |
+| `window`                                | the task window when the edge into the node is that whole window; null for connecting edges |
+| `timestamp_at_start`/`timestamp_at_end` | the start and end of the edge                                                               |
+| one column per predicate                | its count over the edge                                                                     |
+
+The long stats join onto the labels on `subject_id` and `prediction_time`; where two trigger events share a prediction time, `trigger` tells them apart. In Python, `aces.window_stats.window_stats_long(query(cfg, predicates_df), cfg)` gives the same table.
+
+### Window Tree
+
+`aces-tree` prints the window tree of a task configuration: how each node is reached from its parent, the window each edge spans, its constraints, the label, and the index time.
+
+```bash
+aces-tree sample_configs/inhospital_mortality.yaml
+```
+
+```plaintext
+trigger: admission
+┣━━ +24h                          input.end     ⇐ index time
+┃   ┗━━ ← record start            input.start   input: _ANY_EVENT ≥ 5
+┗━━ +2d                           gap.end       gap: admission = 0, discharge = 0, death = 0
+    ┗━━ → next discharge_or_death target.end    target: label = death
+```
+
 ______________________________________________________________________
 
 ## Detailed Instructions
