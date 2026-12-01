@@ -202,23 +202,25 @@ The long stats join onto the labels on `subject_id` and `prediction_time`; where
 
 ### Window Tree
 
-`aces-tree` draws the window tree of a task configuration top-down from the trigger. Each edge is labeled with how its node is reached from its parent and, when the edge is a whole task window, with the window's constraints and label. The index time is marked on its node.
+`aces-tree` draws the window tree of a task configuration top-down from the trigger, with sibling branches ordered by time. Each edge is labeled with how its node is reached from its parent and, when the edge is a whole task window, with the window's name. The index time is marked on its node, and a legend under the tree lists each window's constraints and label.
 
 ```bash
 aces-tree sample_configs/inhospital_mortality.yaml
 ```
 
 ```plaintext
-            trigger: admission
-      ┌──────────────┴───────────────┐
-      │ +24h                         │ +2d
-  input.end                          │ gap: admission = 0
-(index time)                         │      discharge = 0
-      │ ← record start               │      death = 0
-      │ input: _ANY_EVENT ≥ 5     gap.end
- input.start                         │ → next discharge_or_death
-                                     │ target: label = death
-                                target.end
+         trigger: admission
+      ┌───────────┴───────────┐
+      │ +24h                  │ +2d
+  input.end                   │ gap
+(index time)               gap.end
+      │ ← record start        │ → next discharge_or_death
+      │ input                 │ target
+ input.start             target.end
+
+input   _ANY_EVENT ≥ 5
+gap     admission = 0, discharge = 0, death = 0
+target  label: death
 ```
 
 ______________________________________________________________________

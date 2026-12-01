@@ -11,7 +11,8 @@ import pytest
 from .test_other_meds import MEDS_SHARDS
 from .utils import needs_working_cli, run_command
 
-# A 30-day readmission task after a stay with at least 4 events in the record by 24h into it.
+# The whiteboard task: a 30-day readmission after a hospital stay, for patients with at least 4 events in
+# their history before the admission (10 on the board; the test data is small).
 TASK = """
 predicates:
   admission:
@@ -20,11 +21,11 @@ predicates:
     code: {regex: DISCHARGE//.*}
 trigger: admission
 windows:
-  input:
+  history:
     start: NULL
-    end: trigger + 24h
+    end: trigger
     start_inclusive: True
-    end_inclusive: True
+    end_inclusive: False
     has:
       _ANY_EVENT: (4, None)
   gap:
@@ -49,23 +50,26 @@ windows:
     label: admission
 """
 
-NODES = ["input.end", "input.start", "gap.end", "hosp_stay.end", "target.end"]
-WINDOWS = [None, "input", "gap", "hosp_stay", "target"]
+NODES = ["history.start", "gap.end", "hosp_stay.end", "target.end"]
+WINDOWS = ["history", "gap", "hosp_stay", "target"]
 
 WANT_TREE = """\
-            trigger: admission
-     ┌───────────────┴───────────────┐
-     │ +24h                          │ +24h
- input.end                           │ gap: admission = 0
-     │ ← record start                │      discharge = 0
-     │ input: _ANY_EVENT ≥ 4      gap.end
-input.start                          │ → next discharge
-                                     │ hosp_stay
-                               hosp_stay.end
-                               (index time)
-                                     │ +30d
-                                     │ target: label = admission
-                                target.end
+         trigger: admission
+      ┌───────────┴────────────┐
+      │ ← record start         │ +24h
+      │ history                │ gap
+history.start               gap.end
+                               │ → next discharge
+                               │ hosp_stay
+                         hosp_stay.end
+                         (index time)
+                               │ +30d
+                               │ target
+                          target.end
+
+history  _ANY_EVENT ≥ 4
+gap      admission = 0, discharge = 0
+target   label: admission
 """
 
 
@@ -119,7 +123,7 @@ def test_long_window_stats_line_up_with_the_labels():
 
     by_window = {w: stats.filter(pl.col("node") == n) for n, w in zip(NODES, WINDOWS, strict=True) if w}
     # Each window's row holds what the task checked on it and what the labels were read from.
-    assert (by_window["input"]["_ANY_EVENT"] >= 4).all()
+    assert (by_window["history"]["_ANY_EVENT"] >= 4).all()
     assert (by_window["gap"]["admission"] == 0).all() and (by_window["gap"]["discharge"] == 0).all()
     hosp_stay = by_window["hosp_stay"]
     assert (hosp_stay["timestamp_at_end"] == hosp_stay["prediction_time"]).all()
