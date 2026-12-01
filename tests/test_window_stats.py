@@ -1,5 +1,6 @@
 """End to end: ``aces-cli`` writes the window stats of every trigger event, wide or long, for any data
-standard; ``aces-tree`` prints the window tree of a task config."""
+standard, and the trigger events at every node of the window tree as it runs; ``aces-tree`` prints the
+window tree of a task config, with the counts per node of a run."""
 
 import subprocess
 import tempfile
@@ -176,6 +177,76 @@ def test_aces_tree_prints_the_window_tree():
         config_fp.write_text(TASK)
         out = subprocess.run(["aces-tree", str(config_fp)], capture_output=True, text=True, check=True)
     assert out.stdout == WANT_TREE
+
+
+@needs_working_cli
+def test_node_stats_hold_every_trigger_event_at_every_node_it_reached():
+    with tempfile.TemporaryDirectory() as root:
+        root = Path(root)
+        data = {"data.standard": "meds", "data.path": str(write_meds(root))}
+        plain_fp, _ = run_cli(root, data)
+        plain = pl.read_parquet(plain_fp)
+        nodes_dir = root / "nodes"
+        labels_fp, stats_fp = run_cli(root, data, window_stats_format="long", node_stats_dir=str(nodes_dir))
+        labels, stats = pl.read_parquet(labels_fp), pl.read_parquet(stats_fp)
+        files = sorted(p.name for p in (nodes_dir / "task").iterdir())
+        frames = {
+            f.split("_", 1)[1].removesuffix(".parquet"): pl.read_parquet(nodes_dir / "task" / f)
+            for f in files
+        }
+        config_fp = root / "cohort" / "task.yaml"
+        tree = subprocess.run(
+            ["aces-tree", str(config_fp), "--node_stats", str(nodes_dir / "task")],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+
+    # Writing the node stats does not change the labels.
+    assert labels.equals(plain)
+
+    # One file per node, in the order the query computes them (the tree's preorder), the trigger first.
+    assert files == [f"{i:02d}_{n}.parquet" for i, n in enumerate(["trigger", *NODES])]
+
+    triggers = frames.pop("trigger")
+    key = ["subject_id", "trigger"]
+    assert triggers.columns == [*key, "node"]
+    for node, window in zip(NODES, WINDOWS, strict=True):
+        frame = frames[node]
+        assert frame.columns[:4] == [*key, "node", "window"]
+        assert frame.columns[-2:] == ["passed", "failed"]
+        assert (frame["node"] == node).all() and (frame["window"] == window).all()
+        assert frame.select(key).is_unique().all()
+        # A trigger event passed exactly when nothing failed.
+        assert frame["passed"].equals(frame["failed"].list.len() == 0, check_names=False)
+
+    # Every trigger event reaches the trigger's children, and only those that passed a node reach its child.
+    assert len(frames["history.start"]) == len(frames["gap.end"]) == len(triggers)
+    for parent, child in [("gap.end", "hosp_stay.end"), ("hosp_stay.end", "target.end")]:
+        passed = frames[parent].filter("passed").select(key)
+        assert frames[child].select(key).sort(key).equals(passed.sort(key))
+
+    # The trigger events that passed every node are exactly the labeled ones.
+    passed_all = pl.concat([f.filter("passed").select(key) for f in frames.values()]).group_by(key).len()
+    cohort = passed_all.filter(pl.col("len") == len(NODES)).select(key)
+    assert cohort.sort(key).equals(stats.select(key).unique().sort(key))
+    assert len(cohort) == len(labels) > 0
+
+    # The reasons name the checks that failed.
+    history = frames["history.start"].filter(~pl.col("passed"))
+    assert len(history) > 0
+    assert (history["failed"].list.first() == "_ANY_EVENT ≥ 4").all() and (history["_ANY_EVENT"] < 4).all()
+    reasons = set(frames["gap.end"]["failed"].explode().drop_nulls())
+    assert reasons <= {"admission = 0", "discharge = 0"}
+
+    # aces-tree draws the same counts.
+    assert f"{len(triggers):,} trigger events" in tree
+    for node in NODES:
+        frame = frames[node]
+        assert f"{frame['passed'].sum():,} of {len(frame):,} pass" in tree
+    assert tree.rstrip().endswith(
+        f"cohort: {len(labels):,} of {len(triggers):,} trigger events pass every node"
+    )
 
 
 @pytest.mark.parametrize("args", [[], ["missing.yaml"]])

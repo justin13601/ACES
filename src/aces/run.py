@@ -15,6 +15,7 @@ from meds import LabelSchema
 from omegaconf import DictConfig, OmegaConf
 
 from . import config, predicates, query
+from .node_stats import NodeStatsWriter
 from .window_stats import window_stats_long
 
 logger = logging.getLogger(__name__)
@@ -175,7 +176,11 @@ def main(cfg: DictConfig) -> None:  # pragma: no cover
     predicates_df = predicates.get_predicates_df(task_cfg, cfg.data)
 
     # query results
-    result = query.query(task_cfg, predicates_df)
+    on_node = None
+    if cfg.node_stats_dir:
+        logger.info(f"Writing the trigger events at each node of the window tree to '{cfg.node_stats_path}'.")
+        on_node = NodeStatsWriter(task_cfg, cfg.node_stats_path)
+    result = query.query(task_cfg, predicates_df, on_node=on_node)
     result_is_empty = len(result) == 0
 
     # save results to parquet

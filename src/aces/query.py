@@ -11,7 +11,7 @@ from bigtree import preorder_iter
 
 from .config import EventConfig, TaskExtractorConfig
 from .constraints import check_constraints, check_static_variables
-from .extract_subtree import extract_subtree
+from .extract_subtree import NodeCallback, extract_subtree
 from .types import PRED_CNT_TYPE
 from .utils import log_tree, parse_timedelta
 
@@ -110,12 +110,18 @@ def add_trigger_grid(trigger: EventConfig, predicates_df: pl.DataFrame) -> pl.Da
     )
 
 
-def query(cfg: TaskExtractorConfig, predicates_df: pl.DataFrame) -> pl.DataFrame:
+def query(
+    cfg: TaskExtractorConfig, predicates_df: pl.DataFrame, on_node: NodeCallback | None = None
+) -> pl.DataFrame:
     """Query a task using the provided configuration file and predicates dataframe.
 
     Args:
         cfg: TaskExtractorConfig object of the configuration file.
         predicates_df: Polars predicates dataframe.
+        on_node: If given, called with each node of the window tree and one row per trigger event that
+            reached it, as soon as the node is computed (see ``extract_subtree``; the root is reported first,
+            with ``subject_id`` and ``trigger`` for every trigger event). ``aces.node_stats.NodeStatsWriter``
+            writes these to files.
 
     Returns:
         polars.DataFrame: The result of the task query, containing subjects who satisfy the conditions
@@ -270,7 +276,20 @@ def query(cfg: TaskExtractorConfig, predicates_df: pl.DataFrame) -> pl.DataFrame
         logger.warning(f"No valid rows found for the trigger event '{cfg.trigger.predicate}'. Exiting.")
         return pl.DataFrame()
 
-    result = extract_subtree(cfg.window_tree, prospective_root_anchors, predicates_df)
+    anchor_triggers = None
+    if on_node is not None:
+        anchor_triggers = prospective_root_anchors.with_columns(
+            pl.col("subtree_anchor_timestamp").alias("trigger")
+        )
+        on_node(cfg.window_tree, anchor_triggers.drop("subtree_anchor_timestamp"))
+
+    result = extract_subtree(
+        cfg.window_tree,
+        prospective_root_anchors,
+        predicates_df,
+        on_node=on_node,
+        anchor_triggers=anchor_triggers,
+    )
     if result.is_empty():  # pragma: no cover
         logger.warning("No valid rows found.")
         return pl.DataFrame()

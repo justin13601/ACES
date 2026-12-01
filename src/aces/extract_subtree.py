@@ -2,6 +2,7 @@
 
 import dataclasses
 import logging
+from collections.abc import Callable
 from datetime import timedelta
 
 import polars as pl
@@ -12,12 +13,19 @@ from .constraints import check_constraints
 
 logger = logging.getLogger(__name__)
 
+ANCHOR_KEYS = ["subject_id", "subtree_anchor_timestamp"]
+
+#: Called with a tree node and one row per trigger event that reached it (see ``extract_subtree``).
+NodeCallback = Callable[[Node, pl.DataFrame], None]
+
 
 def extract_subtree(
     subtree: Node,
     subtree_anchor_realizations: pl.DataFrame,
     predicates_df: pl.DataFrame,
     subtree_root_offset: timedelta = timedelta(0),
+    on_node: NodeCallback | None = None,
+    anchor_triggers: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
     """The main algorithmic recursive call to identify valid realizations of a subtree.
 
@@ -48,6 +56,16 @@ def extract_subtree(
         predicates_df: The dataframe containing the predicates to summarize. This dataframe will have the
             following mandatory columns:
         subtree_root_offset: The temporal offset of the subtree root relative to the subtree anchor.
+        on_node: If given, called for each child node as soon as its window is checked, before the
+            recursion into it, so a branch's nodes are reported before its next sibling is computed. It is
+            passed the child node and one row per trigger event whose realization reached the subtree anchor:
+            ``subject_id``, ``trigger``, the window summary (``timestamp_at_start``, ``timestamp_at_end``,
+            the predicate counts), ``child_anchor_timestamp`` (null when the window never closes), and
+            ``passed``, whether the window met its constraints and closed. Rows that passed may still be
+            dropped later, by a descendant or by a sibling branch.
+        anchor_triggers: Required with ``on_node``: the trigger event (``trigger``) behind each subtree
+            anchor (``subject_id``, ``subtree_anchor_timestamp``). One anchor may stand for several trigger
+            events. At the root, each anchor is its own trigger.
 
     Returns:
         pl.DataFrame: The result of the subtree extraction, containing subjects who satisfy the conditions
@@ -276,6 +294,9 @@ def extract_subtree(
             ...
         ValueError: Invalid endpoint expression: '(True, 42, datetime.timedelta(0))'
     """
+    if on_node is not None and anchor_triggers is None:
+        raise ValueError("on_node needs anchor_triggers to tell which trigger event each anchor belongs to.")
+
     recursive_results = []
     predicate_cols = [c for c in predicates_df.columns if c not in {"subject_id", "timestamp"}]
 
@@ -332,6 +353,7 @@ def extract_subtree(
         window_summary_df = window_summary_df.join(
             subtree_anchor_realizations, on=["subject_id", "subtree_anchor_timestamp"], how="inner"
         )
+        candidates_df = window_summary_df
 
         # Step 3: Filter to where constraints are valid
         window_summary_df = check_constraints(child.constraints, window_summary_df)
@@ -341,6 +363,24 @@ def extract_subtree(
         # has no realization, so it must not be passed on: a null anchor matches nothing in the joins below,
         # and the left joins of Step 6 would keep it as a row that is null but for `subject_id` (#232).
         window_summary_df = window_summary_df.filter(pl.col("child_anchor_timestamp").is_not_null())
+
+        # Step 3.6: Report the node, per trigger event, and map the child anchors back to trigger events.
+        child_anchor_triggers = None
+        if on_node is not None:
+            passed = window_summary_df.select(*ANCHOR_KEYS, pl.lit(True).alias("passed"))
+            on_node(
+                child,
+                candidates_df.join(anchor_triggers, on=ANCHOR_KEYS, how="inner")
+                .join(passed, on=ANCHOR_KEYS, how="left")
+                .with_columns(pl.col("passed").fill_null(False))
+                .drop("subtree_anchor_timestamp"),
+            )
+            child_anchor_triggers = (
+                window_summary_df.join(anchor_triggers, on=ANCHOR_KEYS, how="inner")
+                .select("subject_id", "child_anchor_timestamp", "trigger")
+                .rename({"child_anchor_timestamp": "subtree_anchor_timestamp"})
+                .unique(maintain_order=True)
+            )
 
         # Step 4: Produce child anchor realizations
         child_anchor_realizations = window_summary_df.select(
@@ -354,6 +394,8 @@ def extract_subtree(
             child_anchor_realizations,
             predicates_df,
             child_root_offset,
+            on_node,
+            child_anchor_triggers,
         )
 
         # Step 6: Join summaries and timestamps

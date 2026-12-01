@@ -6,20 +6,26 @@ predicate (``→ next discharge``). Each edge is labeled with that step and, whe
 window, with the window's name; a legend under the tree lists what each window checks and its label. The
 index time is marked on its node, and siblings are ordered by time.
 
-The ``aces-tree`` command prints the tree of a task config:
+The ``aces-tree`` command prints the tree of a task config, optionally with the number of trigger events
+that reached and passed each node in the node stats of a run (see ``aces.node_stats``):
 
     aces-tree path/to/task.yaml
+    aces-tree path/to/task.yaml --node_stats node_stats/task
 """
 
 import argparse
 import dataclasses
 from datetime import timedelta
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from bigtree import Node
 
 from .config import TaskExtractorConfig
 from .types import END_OF_RECORD_KEY, START_OF_RECORD_KEY, TemporalWindowBounds, ToEventWindowBounds
+
+if TYPE_CHECKING:  # pragma: no cover
+    from .node_stats import NodeCounts
 
 TRIGGER = "trigger"
 
@@ -291,7 +297,7 @@ def _layout(label: list[str], children: list[_Block], gap: int = 3) -> _Block:
     return _Block(_centered(label, anchor + shift) + rows, anchor + shift)
 
 
-def render_task_tree(cfg: TaskExtractorConfig) -> str:
+def render_task_tree(cfg: TaskExtractorConfig, counts: "NodeCounts | None" = None) -> str:
     """Draws the window tree of a task config top-down, with a legend of what each window checks.
 
     The trigger is the root. Each node is a window boundary, and each edge is labeled with how its node is
@@ -299,6 +305,11 @@ def render_task_tree(cfg: TaskExtractorConfig) -> str:
     whole task window, with the window's name. Edges with no window name only connect a window to the tree.
     Siblings are ordered by time (see ``time_order``), and the index time is marked on its node. The legend
     under the tree lists each window's constraints and label, in the order of the config.
+
+    With ``counts`` (from ``aces.node_stats.node_counts``), the root shows the number of trigger events,
+    each node how many of the trigger events that reached it passed its window (``pending`` if the node has
+    not been computed yet), and a last line the size of the cohort: the trigger events that passed every
+    node.
 
     Examples:
         The task sketched on the whiteboard: a 30-day readmission after a hospital stay with an XYZ
@@ -377,6 +388,36 @@ def render_task_tree(cfg: TaskExtractorConfig) -> str:
         point.start
         <BLANKLINE>
         point  zero length, at point.start; not checked: B ≥ 1
+
+        With the counts of a run, partway through:
+
+        >>> from .node_stats import NodeCounts
+        >>> cfg = TaskExtractorConfig(
+        ...     predicates={"A": PlainPredicateConfig("A"), "B": PlainPredicateConfig("B")},
+        ...     trigger=EventConfig("A"),
+        ...     windows={
+        ...         "input": WindowConfig(None, "trigger", True, False, has={"_ANY_EVENT": "(10, None)"}),
+        ...         "target": WindowConfig("trigger", "start + 30d", False, True, label="B"),
+        ...     },
+        ...     label_window="target",
+        ... )
+        >>> reached, passed = {"trigger": 1500, "input.start": 1500}, {"trigger": 1500, "input.start": 1210}
+        >>> counts = NodeCounts(reached, passed)
+        >>> print(render_task_tree(cfg, counts))
+                        trigger: A
+                   1,500 trigger events
+                 ┌───────────┴───────────┐
+                 │ ← record start        │ +30d
+                 │ input                 │ target
+            input.start             target.end
+        1,210 of 1,500 pass           pending
+        <BLANKLINE>
+        input   _ANY_EVENT ≥ 10
+        target  label: B
+        >>> counts.reached["target.end"], counts.passed["target.end"] = 1210, 1210
+        >>> counts.cohort = 1210
+        >>> print(render_task_tree(cfg, counts).splitlines()[-1])
+        cohort: 1,210 of 1,500 trigger events pass every node
     """
     trigger = cfg.trigger.predicate
     if cfg.trigger.every:
@@ -413,7 +454,16 @@ def render_task_tree(cfg: TaskExtractorConfig) -> str:
                 _Block([" " * block.anchor + "│ " + line for line in edge] + block.lines, block.anchor)
             )
         label = [name, "(index time)"] if node.node_name == index_node else [name]
+        if counts is not None:
+            label.append(count_label(node.node_name))
         return _layout(label, children)
+
+    def count_label(node: str) -> str:
+        if node == TRIGGER:
+            return f"{counts.reached.get(TRIGGER, 0):,} trigger events"
+        if node not in counts.reached:
+            return "pending"
+        return f"{counts.passed[node]:,} of {counts.reached[node]:,} pass"
 
     lines = render(cfg.window_tree, f"{TRIGGER}: {trigger}").lines
     for window, config in cfg.windows.items():
@@ -427,6 +477,9 @@ def render_task_tree(cfg: TaskExtractorConfig) -> str:
     if legend:
         width = max(len(window) for window in legend) + 2
         lines += [""] + [f"{w:<{width}}{legend[w]}" for w in cfg.windows if w in legend]
+    if counts is not None and counts.cohort is not None:
+        total = counts.reached.get(TRIGGER, 0)
+        lines += ["", f"cohort: {counts.cohort:,} of {total:,} trigger events pass every node"]
     return "\n".join(line.rstrip() for line in lines)
 
 
@@ -458,6 +511,19 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--predicates_path", type=Path, default=None, help="Optional predicates-only file to override with."
     )
+    parser.add_argument(
+        "--node_stats",
+        type=Path,
+        nargs="+",
+        default=None,
+        metavar="DIR",
+        help="Node stats directories of a run (one per shard) to count the trigger events per node from.",
+    )
     args = parser.parse_args(argv)
     cfg = TaskExtractorConfig.load(config_path=args.config_path, predicates_path=args.predicates_path)
-    print(render_task_tree(cfg))
+    counts = None
+    if args.node_stats:
+        from .node_stats import node_counts
+
+        counts = node_counts(cfg, args.node_stats)
+    print(render_task_tree(cfg, counts))
