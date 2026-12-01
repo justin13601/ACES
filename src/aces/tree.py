@@ -40,14 +40,20 @@ def format_timedelta(delta: timedelta) -> str:
         '+1m30s'
         >>> format_timedelta(timedelta(0))
         '+0s'
+        >>> format_timedelta(timedelta(seconds=-0.5))
+        '-0.5s'
+        >>> format_timedelta(timedelta(minutes=1, seconds=1.25))
+        '+1m1.25s'
     """
     sign = "-" if delta < timedelta(0) else "+"
-    seconds = int(abs(delta).total_seconds())
+    delta = abs(delta)
+    seconds = delta.days * 86400 + delta.seconds
     days, seconds = divmod(seconds, 86400)
     if days < 2:
         days, seconds = 0, seconds + days * 86400
     hours, seconds = divmod(seconds, 3600)
     minutes, seconds = divmod(seconds, 60)
+    seconds += delta.microseconds / 1e6 if delta.microseconds else 0
     parts = [f"{v}{unit}" for v, unit in [(days, "d"), (hours, "h"), (minutes, "m"), (seconds, "s")] if v]
     return sign + ("".join(parts) or "0s")
 
@@ -179,7 +185,8 @@ def boundary_node(cfg: TaskExtractorConfig, window: str, boundary: str) -> str:
     """The tree node at the ``start`` or ``end`` of ``window``.
 
     A boundary that coincides with the event its window references (``start: gap.end``) has no node of its
-    own; it is the node of that event.
+    own; it is the node of that event. The closing boundary of a zero-length window (``end: start``) is the
+    node of its other boundary.
 
     Examples:
         >>> from .config import PlainPredicateConfig, WindowConfig, EventConfig
@@ -197,11 +204,19 @@ def boundary_node(cfg: TaskExtractorConfig, window: str, boundary: str) -> str:
         'trigger'
         >>> boundary_node(cfg, "target", "end")
         'target.end'
+        >>> cfg = TaskExtractorConfig(
+        ...     predicates={"A": PlainPredicateConfig("A")},
+        ...     trigger=EventConfig("A"),
+        ...     windows={"point": WindowConfig("trigger + 24h", "start", True, True)},
+        ... )
+        >>> boundary_node(cfg, "point", "end")
+        'point.start'
     """
     node = f"{window}.{boundary}"
     while node not in cfg.window_nodes:
-        window = node.split(".")[0]
-        node = ".".join(cfg.windows[window].referenced_event)
+        window, boundary = node.split(".")
+        root = cfg.windows[window].root_node
+        node = f"{window}.{root}" if boundary != root else ".".join(cfg.windows[window].referenced_event)
     return node
 
 
@@ -347,6 +362,21 @@ def render_task_tree(cfg: TaskExtractorConfig) -> str:
                            │ ← previous icu_in
                            │ stay
                       stay.start
+
+        A zero-length window (``end: start``) has no edge of its own, so the legend says where it sits. ACES
+        does not check the constraints of such a window, so the legend says that too:
+
+        >>> cfg = TaskExtractorConfig(
+        ...     predicates={"A": PlainPredicateConfig("A"), "B": PlainPredicateConfig("B")},
+        ...     trigger=EventConfig("A"),
+        ...     windows={"point": WindowConfig("trigger + 24h", "start", True, True, has={"B": "(1, None)"})},
+        ... )
+        >>> print(render_task_tree(cfg))
+        trigger: A
+             │ +24h
+        point.start
+        <BLANKLINE>
+        point  zero length, at point.start; not checked: B ≥ 1
     """
     trigger = cfg.trigger.predicate
     if cfg.trigger.every:
@@ -386,6 +416,14 @@ def render_task_tree(cfg: TaskExtractorConfig) -> str:
         return _layout(label, children)
 
     lines = render(cfg.window_tree, f"{TRIGGER}: {trigger}").lines
+    for window, config in cfg.windows.items():
+        if window_closing_node(cfg, window) not in cfg.window_nodes:
+            notes = [f"zero length, at {boundary_node(cfg, window, config.root_node)}"]
+            if config.has:
+                notes.append("not checked: " + ", ".join(format_constraint(*c) for c in config.has.items()))
+            if window == cfg.label_window:
+                notes.append(f"label: {config.label}")
+            legend[window] = "; ".join(notes)
     if legend:
         width = max(len(window) for window in legend) + 2
         lines += [""] + [f"{w:<{width}}{legend[w]}" for w in cfg.windows if w in legend]

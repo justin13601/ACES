@@ -191,14 +191,14 @@ aces-cli cohort_name="readmission" cohort_dir="sample_configs/" data.standard=me
 
 | column                                  | meaning                                                                                     |
 | --------------------------------------- | ------------------------------------------------------------------------------------------- |
-| `subject_id`, `prediction_time`, ...    | the trigger event's key and labels, as in the main output (repeated on each of its rows)    |
+| `subject_id`, `prediction_time`, ...    | the trigger event's key and labels, named as in the main output (repeated on each row)      |
 | `trigger`                               | the time of the trigger event                                                               |
 | `node`                                  | the node of the window tree, e.g. `gap.end`                                                 |
 | `window`                                | the task window when the edge into the node is that whole window; null for connecting edges |
 | `timestamp_at_start`/`timestamp_at_end` | the start and end of the edge                                                               |
 | one column per predicate                | its count over the edge                                                                     |
 
-The long stats join onto the labels on `subject_id` and `prediction_time`; where two trigger events share a prediction time, `trigger` tells them apart. In Python, `aces.window_stats.window_stats_long(query(cfg, predicates_df), cfg)` gives the same table.
+The key columns carry the names of the main output, which depend on the data standard: for MEDS, the CLI renames `index_timestamp` and `label` to `prediction_time` and `boolean_value`; for the other standards, and in Python, they keep their names. The long stats join onto the labels on `subject_id` and that time column (`prediction_time` or `index_timestamp`); where two trigger events share it, `trigger` tells them apart. In Python, `aces.window_stats.window_stats_long(query(cfg, predicates_df), cfg)` gives the same rows, with the column names `query` returns.
 
 ### Window Tree
 

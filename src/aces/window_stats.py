@@ -89,7 +89,18 @@ def window_stats_long(result: pl.DataFrame, cfg: TaskExtractorConfig) -> pl.Data
         ╞╡
         └┘
 
-        A predicate named like an added column would be overwritten, so it is refused:
+        A predicate named like an added column would be overwritten, so it is refused. Names that only the
+        reshaping uses internally are free to use:
+
+        >>> cfg = TaskExtractorConfig(
+        ...     predicates={"__row": PlainPredicateConfig("R"), "__position": PlainPredicateConfig("P")},
+        ...     trigger=EventConfig("__row"),
+        ...     windows={"target": WindowConfig("trigger", "start + 1d", False, True)},
+        ... )
+        >>> preds = predicates_df.rename({"adm": "__row", "dis": "__position"})
+        >>> window_stats_long(query(cfg, preds), cfg).select("node", "__row", "__position").rows()
+        [('target.end', 0, 0), ('target.end', 0, 0)]
+
 
         >>> cfg = TaskExtractorConfig(
         ...     predicates={"window": PlainPredicateConfig("W")},
@@ -114,7 +125,8 @@ def window_stats_long(result: pl.DataFrame, cfg: TaskExtractorConfig) -> pl.Data
         )
 
     windows = {window_closing_node(cfg, w): w for w in cfg.windows}
-    row, position = "__row", "__position"
+    # Predicate names are word characters only, so these internal names can never clash with one.
+    row, position = "#row", "#position"
     result = result.with_row_index(row)
 
     stacked = pl.concat(
