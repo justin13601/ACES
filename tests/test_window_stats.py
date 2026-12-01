@@ -53,12 +53,19 @@ NODES = ["input.end", "input.start", "gap.end", "hosp_stay.end", "target.end"]
 WINDOWS = [None, "input", "gap", "hosp_stay", "target"]
 
 WANT_TREE = """\
-trigger: admission
-┣━━ +24h                 input.end
-┃   ┗━━ ← record start   input.start     input: _ANY_EVENT ≥ 4
-┗━━ +24h                 gap.end         gap: admission = 0, discharge = 0
-    ┗━━ → next discharge hosp_stay.end   hosp_stay  ⇐ index time
-        ┗━━ +30d         target.end      target: label = admission
+            trigger: admission
+     ┌───────────────┴───────────────┐
+     │ +24h                          │ +24h
+ input.end                           │ gap: admission = 0
+     │ ← record start                │      discharge = 0
+     │ input: _ANY_EVENT ≥ 4      gap.end
+input.start                          │ → next discharge
+                                     │ hosp_stay
+                               hosp_stay.end
+                               (index time)
+                                     │ +30d
+                                     │ target: label = admission
+                                target.end
 """
 
 
