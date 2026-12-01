@@ -15,6 +15,8 @@ from meds import LabelSchema
 from omegaconf import DictConfig, OmegaConf
 
 from . import config, predicates, query
+from .node_stats import NodeStatsWriter
+from .window_stats import window_stats_long
 
 logger = logging.getLogger(__name__)
 config_yaml = files("aces").joinpath("configs/_aces.yaml")
@@ -118,6 +120,43 @@ def get_and_validate_label_schema(df: pl.DataFrame) -> pa.Table:
     return LabelSchema.align(df.to_arrow())
 
 
+def write_window_stats(
+    result: pl.DataFrame, task_cfg: config.TaskExtractorConfig, filepath: str | Path, window_stats_format: str
+) -> None:
+    """Writes the window summaries of a query result, as returned (``wide``) or one row per window (``long``).
+
+    Examples:
+        >>> import tempfile
+        >>> from aces.config import EventConfig, PlainPredicateConfig, WindowConfig
+        >>> task_cfg = config.TaskExtractorConfig(
+        ...     predicates={"A": PlainPredicateConfig("A")},
+        ...     trigger=EventConfig("A"),
+        ...     windows={"target": WindowConfig("trigger", "start + 1d", False, True)},
+        ... )
+        >>> result = query.query(task_cfg, pl.DataFrame({
+        ...     "subject_id": [1, 1], "timestamp": [datetime(2020, 1, 1), datetime(2020, 1, 2)], "A": [1, 0],
+        ... }))
+        >>> with tempfile.TemporaryDirectory() as d:
+        ...     for window_stats_format in ("wide", "long"):
+        ...         path = Path(d) / window_stats_format / "stats.parquet"
+        ...         write_window_stats(result, task_cfg, path, window_stats_format)
+        ...         print(window_stats_format, pl.read_parquet(path).columns)
+        wide ['subject_id', 'trigger', 'target.end_summary']
+        long ['subject_id', 'trigger', 'node', 'window', 'timestamp_at_start', 'timestamp_at_end', 'A']
+        >>> write_window_stats(result, task_cfg, "unused.parquet", "tall")
+        Traceback (most recent call last):
+            ...
+        ValueError: window_stats_format must be 'wide' or 'long', got 'tall'.
+    """
+    if window_stats_format == "long":
+        result = window_stats_long(result, task_cfg)
+    elif window_stats_format != "wide":
+        raise ValueError(f"window_stats_format must be 'wide' or 'long', got '{window_stats_format}'.")
+    Path(filepath).parent.mkdir(exist_ok=True, parents=True)
+    result.write_parquet(filepath)
+    logger.info(f"Window stats ({window_stats_format}) saved to '{filepath}'.")
+
+
 @hydra.main(version_base=None, config_path=str(config_yaml.parent.resolve()), config_name=config_yaml.stem)
 def main(cfg: DictConfig) -> None:  # pragma: no cover
     st = datetime.now()
@@ -137,7 +176,11 @@ def main(cfg: DictConfig) -> None:  # pragma: no cover
     predicates_df = predicates.get_predicates_df(task_cfg, cfg.data)
 
     # query results
-    result = query.query(task_cfg, predicates_df)
+    on_node = None
+    if cfg.node_stats_dir:
+        logger.info(f"Writing the trigger events at each node of the window tree to '{cfg.node_stats_path}'.")
+        on_node = NodeStatsWriter(task_cfg, cfg.node_stats_path)
+    result = query.query(task_cfg, predicates_df, on_node=on_node)
     result_is_empty = len(result) == 0
 
     # save results to parquet
@@ -159,11 +202,12 @@ def main(cfg: DictConfig) -> None:  # pragma: no cover
                 result = result.with_columns(pl.lit(None, dtype=pl.Int64).alias(LabelSchema.subject_id_name))
                 result = result.head(0)
         if cfg.window_stats_dir:
-            Path(cfg.window_stats_filepath).parent.mkdir(exist_ok=True, parents=True)
-            result.write_parquet(cfg.window_stats_filepath)
+            write_window_stats(result, task_cfg, cfg.window_stats_filepath, cfg.window_stats_format)
         result = get_and_validate_label_schema(result)
         pq.write_table(result, cfg.output_filepath)
     else:
+        if cfg.window_stats_dir:
+            write_window_stats(result, task_cfg, cfg.window_stats_filepath, cfg.window_stats_format)
         result.write_parquet(cfg.output_filepath, use_pyarrow=True)
     logger.info(f"Completed in {datetime.now() - st}. Results saved to '{cfg.output_filepath}'.")
 

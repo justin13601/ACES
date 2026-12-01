@@ -13,9 +13,16 @@ predicates_path: null
 # Path to store the output file. The `${data._prefix}` addition allows us to add shard specific prefixes in a
 # sharded data mode.
 output_filepath: ${cohort_dir}/${cohort_name}${data._prefix}.parquet
-# Optional path to store the output file with the raw window data.
+# Optional directory to also store the start, end, and predicate counts of every window of every trigger event.
 window_stats_dir: null
 window_stats_filepath: ${window_stats_dir}/${cohort_name}${data._prefix}.parquet
+# Layout of the window stats: `wide` (one row per trigger event, one struct column per window, as returned by
+# `query`) or `long` (one row per trigger event and window, see `aces.window_stats.window_stats_long`).
+window_stats_format: wide
+# Optional directory to write, while the query runs, one file per node of the window tree with the trigger
+# events that reached it and whether they passed (see `aces.node_stats`). `aces-tree --node_stats` counts them.
+node_stats_dir: null
+node_stats_path: ${node_stats_dir}/${cohort_name}${data._prefix}
 
 log_dir: ${cohort_dir}/${cohort_name}/.logs
 
@@ -67,6 +74,14 @@ hydra:
       config_path (optional): path to the task configuration file, defaults to '<cohort_dir>/<cohort_name>.yaml'
       predicates_path (optional): path to a separate predicates-only configuration file for overriding
       output_filepath (optional): path to the output file, defaults to '<cohort_dir>/<cohort_name>.parquet'
+      window_stats_dir (optional): directory to also save the start, end, and predicate counts of every window
+      window_stats_format (optional): 'wide' (default, one row per trigger event) or 'long' (one row per
+      trigger event and window)
+      node_stats_dir (optional): directory to write, as the query runs, one file per node of the window tree
+      with every trigger event that reached it, whether it passed, and why not
+
+      Use `aces-tree <task.yaml>` to print the window tree of a task configuration, and add
+      `--node_stats <node_stats_dir>/<cohort_name>` to show how many trigger events pass each node.
 
       ---------------- Default Config ----------------
       $CONFIG
