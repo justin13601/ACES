@@ -233,3 +233,46 @@ those endpoints are left unconstrained. Likewise, unreferenced predicates are al
 > the constraint for predicate `name` with constraint `name: (1, 2)` if the count of observations of predicate
 > `name` in a window was either 1 or 2. All constraints in the dictionary must be satisfied on a window for it
 > to be included.
+
+______________________________________________________________________
+
+### Reusing parts of a task: `includes`
+
+Variants of a task often differ from the original in a few lines, such as one extra constraint. Rather than
+copying the whole file, a configuration can list other YAML files under `includes`, as one path or a list of
+paths relative to the file itself. ACES merges them in order and then merges the file's own keys on top:
+
+- mappings (`predicates`, `windows`, a window's `has`, `metadata`, ...) merge key by key, recursively;
+- any other value (a string, number, list or `null`) replaces the earlier one, so a list such as
+  `supported_datasets` is replaced, not extended;
+- keys cannot be removed, so a partial can add or change predicates, windows and constraints, but not delete
+  them.
+
+An included file need not be a complete task: a _partial_ holds only the part it changes, and may itself list
+`includes`. For example, a partial that excludes patients who die in the target window,
+`partials/death_censored.yaml`:
+
+```yaml
+predicates:
+  death:
+    code: MEDS_DEATH
+windows:
+  target:
+    has:
+      death: (None, 0)
+```
+
+and a variant of a task that uses it, `tasks/my_task_death_censored.yaml`:
+
+```yaml
+includes:
+  - my_task.yaml
+  - ../partials/death_censored.yaml
+metadata:
+  description: my_task, excluding patients who die in the target window.
+```
+
+The variant extracts exactly what the merged configuration would if written out in full, and a
+`predicates_path` overrides its predicates as it would for any other task. To see the merged configuration,
+call {py:func}`aces.config.load_config_dict`, which is also how tools that read a task's `metadata` should
+read a file that uses `includes`.
