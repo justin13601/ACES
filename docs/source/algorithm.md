@@ -342,6 +342,21 @@ appropriately to match the
 [label schema](https://github.com/Medical-Event-Data-Standard/meds/blob/main/src/meds/schema.py#L68) defined
 in MEDS v0.3.
 
+##### Label Timing
+
+For MEDS output with a label window and an `index_timestamp`, ACES also records when each label was settled,
+relative to the prediction time, in three duration columns of the MEDS label schema:
+
+- `time_to_label_event`: to the first occurrence of the label predicate in the label window, the event that
+  made the label positive. Null for a negative label, which is settled by the predicate's absence.
+- `time_to_label_window_start` and `time_to_label_window_end`: to the bounds of the label window. For a
+  window that ends on an event (`start -> discharge`), the end is that event.
+
+The task configuration says how long the label window may be; these say how long it was, sample by sample. A
+task whose window runs for a year, with every positive in its first month, shows it here. The columns are
+written when the installed `meds` label schema has them, and left out otherwise. They are also added to the
+window summaries written with `window_stats_dir`.
+
 ##### Re-order & Return
 
 Finally, given this dataframe, the algorithm will sort the columns by placing `subject_id`, `index_timestamp`,
