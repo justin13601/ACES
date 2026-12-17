@@ -149,24 +149,32 @@ def add_label_timing(
         summary.field("timestamp_at_start").alias("__start"),
         summary.field("timestamp_at_end").alias("__end"),
     )
-    after_start = (
-        pl.col("timestamp") >= pl.col("__start")
-        if window.start_inclusive
-        else pl.col("timestamp") > pl.col("__start")
-    )
     before_end = (
-        pl.col("timestamp") <= pl.col("__end")
-        if window.end_inclusive
-        else pl.col("timestamp") < pl.col("__end")
+        pl.col("__event") <= pl.col("__end") if window.end_inclusive else pl.col("__event") < pl.col("__end")
     )
-    occurrences = predicates_df.filter(pl.col(window.label) > 0).select("subject_id", "timestamp")
+    # The first occurrence of the label predicate at or after each positive's window start (strictly after
+    # it for an exclusive start): an as-of lookup per subject, so the work grows with the number of rows
+    # rather than with positives times occurrences. It is in the window if it is not past the window's end.
+    occurrences = (
+        predicates_df.filter(pl.col(window.label) > 0)
+        .select("subject_id", pl.col("timestamp").alias("__event"))
+        .sort("__event")
+    )
     first_in_window = (
-        frame.filter(pl.col("label") > 0)
+        frame.filter((pl.col("label") > 0) & pl.col("__start").is_not_null())
         .select("__row", "subject_id", "__start", "__end")
-        .join(occurrences, on="subject_id")
-        .filter(after_start & before_end)
-        .group_by("__row")
-        .agg(pl.col("timestamp").min().alias("__event"))
+        .sort("__start")
+        .join_asof(
+            occurrences,
+            left_on="__start",
+            right_on="__event",
+            by="subject_id",
+            strategy="forward",
+            allow_exact_matches=window.start_inclusive,
+            check_sortedness=False,  # both sides were just sorted by the as-of key
+        )
+        .filter(before_end)
+        .select("__row", "__event")
     )
     index = pl.col("index_timestamp")
     return (

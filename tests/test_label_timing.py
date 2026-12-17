@@ -10,6 +10,8 @@ from pathlib import Path
 
 import polars as pl
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from aces.label_timing import LABEL_TIMING_COLUMNS
 from aces.run import LABEL_TIMING_SUPPORTED, get_and_validate_label_schema
@@ -113,3 +115,74 @@ def test_cli_writes_label_timing():
     assert out["time_to_label_event"].to_list() == [timedelta(days=3), None]
     assert out["time_to_label_window_start"].to_list() == [timedelta(days=1)] * 2
     assert out["time_to_label_window_end"].to_list() == [timedelta(days=3), timedelta(days=5)]
+
+
+@settings(max_examples=60, deadline=None)
+@given(
+    data=st.data(),
+    start_inclusive=st.booleans(),
+    end_inclusive=st.booleans(),
+)
+def test_label_event_matches_brute_force(data, start_inclusive, end_inclusive):
+    """The as-of lookup finds the same first label event as checking every occurrence of every subject."""
+    from aces.config import EventConfig, PlainPredicateConfig, TaskExtractorConfig, WindowConfig
+    from aces.label_timing import add_label_timing
+
+    cfg = TaskExtractorConfig(
+        predicates={"A": PlainPredicateConfig("A"), "B": PlainPredicateConfig("B")},
+        trigger=EventConfig("A"),
+        windows={
+            "input": WindowConfig(None, "trigger + 1h", True, True, index_timestamp="end"),
+            "target": WindowConfig("input.end", "start + 5h", start_inclusive, end_inclusive, label="B"),
+        },
+    )
+    hours = st.integers(0, 12)
+    samples = data.draw(st.lists(st.tuples(st.integers(1, 3), hours, st.integers(0, 6)), max_size=12))
+    events = data.draw(st.lists(st.tuples(st.integers(1, 3), hours), max_size=20))
+
+    def at(h: int) -> datetime:
+        return ADMITTED + timedelta(hours=h)
+
+    def counts(subject: int, start: int, end: int) -> int:
+        def inside(h: int) -> bool:
+            after = h >= start if start_inclusive else h > start
+            before = h <= end if end_inclusive else h < end
+            return after and before
+
+        return sum(1 for s, h in events if s == subject and inside(h))
+
+    result = pl.DataFrame(
+        {
+            "subject_id": [s for s, _, _ in samples],
+            "index_timestamp": [at(h) for _, h, _ in samples],
+            "label": [counts(s, h, h + w) for s, h, w in samples],
+            "target.end_summary": [
+                {"timestamp_at_start": at(h), "timestamp_at_end": at(h + w)} for _, h, w in samples
+            ],
+        },
+        schema_overrides={"subject_id": pl.Int64, "label": pl.Int64},
+    )
+    predicates_df = pl.DataFrame(
+        {
+            "subject_id": [s for s, _ in events],
+            "timestamp": [at(h) for _, h in events],
+            "B": [1] * len(events),
+        },
+        schema_overrides={"subject_id": pl.Int64, "timestamp": pl.Datetime("us"), "B": pl.Int64},
+    )
+    if result.is_empty():
+        return
+    got = add_label_timing(result, predicates_df, cfg)["time_to_label_event"].to_list()
+
+    def first(subject: int, start: int, end: int) -> timedelta | None:
+        inside = [
+            h
+            for s, h in events
+            if s == subject
+            and (h >= start if start_inclusive else h > start)
+            and (h <= end if end_inclusive else h < end)
+        ]
+        return timedelta(hours=min(inside) - start) if inside else None
+
+    want = [first(s, h, h + w) for s, h, w in samples]
+    assert got == want
