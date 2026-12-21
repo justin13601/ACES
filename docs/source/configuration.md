@@ -172,8 +172,9 @@ Semantics:
    are rejected.
 4. Used inside `and(event, ...)`, it is non-zero only at that event's rows and the result does not depend on
    which other rows exist. Used on its own (as the trigger, the label or in `has`), it is evaluated at every
-   row, including rows that match no predicate, so ACES does not prune such rows for that task. Window
-   summaries still list every predicate column, and for `within` columns those counts are counts of rows.
+   row, including rows that match no predicate, so ACES does not prune such rows for that task (nor when it is
+   counted by another `within` predicate). Window summaries still list every predicate column; for `within`
+   columns, and predicates derived from them, those counts are counts of the rows that exist.
 
 ______________________________________________________________________
 

@@ -373,3 +373,28 @@ def test_age_in_calendar_years():
     # The birth row itself is 0 (born less than 18 years before itself); compare the event rows.
     assert got[1::2] == want[1::2]
     assert 0 < sum(want) < len(want) // 2
+
+
+def test_or_of_within_inside_and_is_pruned(tmp_path, shard):
+    """``or(within_1, within_2)`` is non-zero at unmatched rows, but inside ``and(hf, ...)`` it is still
+    safe."""
+    text = """
+predicates:
+  discharge: {code: DISCHARGE}
+  hf: {code: DIAGNOSIS//HF}
+  t1dm: {code: DIAGNOSIS//T1DM}
+  hf_soon_after: {within: {of: hf, start: 1d, end: 60d}}
+  no_t1dm_before: {within: {of: t1dm, start: null, end: 0d, max: 0}}
+  either: {expr: "or(hf_soon_after, no_t1dm_before)"}
+  hf_qualified: {expr: "and(hf, either)"}
+trigger: discharge
+windows:
+  input: {start: null, end: trigger, start_inclusive: True, end_inclusive: True, index_timestamp: end}
+  target: {start: trigger, end: start + 365d, start_inclusive: False, end_inclusive: True,
+           label: hf_qualified}
+"""
+    full, expected = _run(tmp_path, shard, text, prune=False)
+    pruned, got = _run(tmp_path, shard, text, prune=True)
+    assert pruned.height < full.height
+    keys = ["subject_id", "trigger", "index_timestamp", "label"]
+    assert got.select(keys).equals(expected.select(keys))

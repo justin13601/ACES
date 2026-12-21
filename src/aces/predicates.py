@@ -712,23 +712,30 @@ def _unmatched_events_can_match(cfg: TaskExtractorConfig) -> bool:
     derived = cfg.derived_predicates
     # Mirrors the condition under which ``get_predicates_df`` broadcasts static values.
     broadcast = any(static & set(d.input_predicates) for d in derived.values())
-    # Within predicates look at other rows, so they can be non-zero at an unmatched row: assume they are.
+    # Within predicates look at other rows, so they can be non-zero at an unmatched row.
     relative = {name for name, d in derived.items() if not isinstance(d, DerivedPredicateConfig)}
 
-    row = pl.DataFrame({p: [int(broadcast and p in static)] for p in cfg.plain_predicates})
-    for name, d in derived.items():  # topological order, as in ``get_predicates_df``
-        expr = pl.lit(1) if name in relative else d.eval_expr()
-        row = row.with_columns(expr.cast(PRED_CNT_TYPE).alias(name))
-    if any(row[name].item() > 0 for name in derived if name not in relative):
+    def synthetic_row(relative_value: int) -> pl.DataFrame:
+        row = pl.DataFrame({p: [int(broadcast and p in static)] for p in cfg.plain_predicates})
+        for name, d in derived.items():  # topological order, as in ``get_predicates_df``
+            expr = pl.lit(relative_value) if name in relative else d.eval_expr()
+            row = row.with_columns(expr.cast(PRED_CNT_TYPE).alias(name))
+        return row
+
+    row = synthetic_row(0)
+    if any(row[name].item() > 0 for name in derived):
         return True
 
     used = {cfg.trigger.predicate, cfg.trigger.until}
     for window in cfg.windows.values():
         used |= window.referenced_predicates | {window.label}
-    # A within predicate used directly, or counted by another within predicate, sees unmatched rows.
-    counted = {i for name in relative for i in derived[name].input_predicates}
-    if relative & (used | counted):
-        return True
+    if relative:
+        # With every within column at 1, no predicate the task uses, and none that a within predicate reads,
+        # may be non-zero: ``and(event, in_stay)`` is 0; a bare ``in_stay`` or ``or(event, in_stay)`` is not.
+        row = synthetic_row(1)
+        read = {i for name in relative for i in derived[name].input_predicates}
+        if any(name in row.columns and row[name].item() > 0 for name in (used | read) - {None}):
+            return True
 
     if not broadcast:
         return False
