@@ -180,6 +180,45 @@ Semantics:
 A plain predicate can still filter a MEDS column named `within`, as any other extra column: with `code` present,
 `within: night` or `within: {regex: ...}` is a column filter, not a `within` predicate.
 
+#### {py:class}`aces.config.DuringPredicateConfig`: Whether Each Event Lies Inside an Interval
+
+A `during` predicate is true at an event that lies inside an interval opened by one predicate and closed by
+another, such as a hospital stay. Combined with the event in `and(...)`, it qualifies that event, e.g. "a
+diabetic ketoacidosis diagnosis recorded during an inpatient or emergency stay":
+
+```yaml
+predicates:
+  admission: {code: {regex: ^HOSPITAL_ADMISSION}}
+  discharge: {code: {regex: ^HOSPITAL_DISCHARGE}}
+  ed_registration: {code: ED_REGISTRATION}
+  ed_out: {code: ED_OUT}
+  dka: {code: {regex: '^DIAGNOSIS//ICD//10CM//E1[013]1'}}
+  in_hospital:
+    during: {opens: admission, closes: discharge}
+  in_ed:
+    during: {opens: ed_registration, closes: ed_out}
+  in_stay: {expr: 'or(in_hospital, in_ed)'}
+  dka_in_stay: {expr: 'and(dka, in_stay)'}
+```
+
+Fields of `during`:
+
+- `opens`, `closes` (required): the predicates whose events open and close the interval. They must differ
+  and cannot be static.
+- `start_inclusive`, `end_inclusive`: whether an event at the opening / closing timestamp is inside.
+  Defaults: `true` (so a diagnosis timed at the discharge of its stay is inside the stay).
+- `truncate`: an optional polars duration (`1d`) to which every timestamp is floored first; with `1d`, events
+  anywhere on the admission or discharge day are inside, as with OMOP visit dates.
+
+Semantics: at an event at time `t`, the predicate is 1 if the latest `opens` event at or before `t` is later
+than the latest `closes` event before `t` (the inclusivity flags turn "at or before" into "before" and vice
+versa). So an `opens` while already inside keeps the interval open, a single `closes` closes it, and an
+interval opened and closed at the same timestamp is closed after it. Like other derived predicates, it is
+evaluated per `(subject_id, timestamp)` row, only at rows that exist, and is 0 on null-time rows. Used inside
+`and(event, ...)` its value does not depend on which other rows exist; used on its own (as the trigger, the label
+or in `has`), or as an input of another `during` predicate, it makes ACES keep every row for that task (no
+pruning). Window summaries count `during` columns, and predicates derived from them, over the rows that exist.
+
 ______________________________________________________________________
 
 ### Events: {py:class}`aces.config.EventConfig`

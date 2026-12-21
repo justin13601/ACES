@@ -9,7 +9,13 @@ import polars as pl
 from omegaconf import DictConfig
 from polars.exceptions import ColumnNotFoundError
 
-from .config import DerivedPredicateConfig, PlainPredicateConfig, TaskExtractorConfig, WithinPredicateConfig
+from .config import (
+    DerivedPredicateConfig,
+    DuringPredicateConfig,
+    PlainPredicateConfig,
+    TaskExtractorConfig,
+    WithinPredicateConfig,
+)
 from .types import (
     ANY_EVENT_COLUMN,
     END_OF_RECORD_KEY,
@@ -714,7 +720,7 @@ def _unmatched_events_can_match(cfg: TaskExtractorConfig) -> bool:
     derived = cfg.derived_predicates
     # Mirrors the condition under which ``get_predicates_df`` broadcasts static values.
     broadcast = any(static & set(d.input_predicates) for d in derived.values())
-    # Within predicates look at other rows, so they can be non-zero at an unmatched row.
+    # Within and during predicates look at other rows, so they can be non-zero at an unmatched row.
     relative = {name for name, d in derived.items() if not isinstance(d, DerivedPredicateConfig)}
 
     def synthetic_row(relative_value: int) -> pl.DataFrame:
@@ -732,7 +738,7 @@ def _unmatched_events_can_match(cfg: TaskExtractorConfig) -> bool:
     for window in cfg.windows.values():
         used |= window.referenced_predicates | {window.label}
     if relative:
-        # With every within column at 1, no predicate the task uses, and none that a within predicate reads,
+        # With every within/during column at 1, no predicate the task uses, and none that one of them reads,
         # may be non-zero: ``and(event, in_stay)`` is 0; a bare ``in_stay`` or ``or(event, in_stay)`` is not.
         row = synthetic_row(1)
         read = {i for name in relative for i in derived[name].input_predicates}
@@ -742,6 +748,82 @@ def _unmatched_events_can_match(cfg: TaskExtractorConfig) -> bool:
     if not broadcast:
         return False
     return bool(static & used)
+
+
+def add_during_predicate(data: pl.DataFrame, name: str, cfg: DuringPredicateConfig) -> pl.DataFrame:
+    """Adds the column ``name`` of a during predicate to a predicates dataframe sorted by subject and
+    timestamp.
+
+    At each row with a timestamp ``t`` (floored to ``cfg.truncate`` if set), it is 1 if the subject's latest
+    ``opens`` event at or before ``t`` is later than their latest ``closes`` event before ``t`` (inclusivity
+    per ``cfg``). Null-time rows get 0. Rows and their order are unchanged.
+
+    Examples:
+        >>> from datetime import datetime
+        >>> data = pl.DataFrame({
+        ...     "subject_id": [1, 1, 1, 1, 1, 1, 1, 2],
+        ...     "timestamp": [None, datetime(2020, 1, 1), datetime(2020, 1, 2), datetime(2020, 1, 3),
+        ...                   datetime(2020, 1, 3, 20), datetime(2020, 1, 9), datetime(2020, 1, 9, 6),
+        ...                   datetime(2020, 1, 5)],
+        ...     "adm": [0, 1, 0, 0, 0, 1, 0, 0],
+        ...     "dis": [0, 0, 0, 1, 0, 1, 0, 1],
+        ... })
+
+        Inside from the admission up to and including the discharge; the Jan 9 admission and discharge at
+        one instant open and close a stay that is over by 06:00:
+
+        >>> cfg = DuringPredicateConfig(opens="adm", closes="dis")
+        >>> add_during_predicate(data, "in_stay", cfg)["in_stay"].to_list()
+        [0, 1, 1, 1, 0, 1, 0, 0]
+
+        Excluding the closing timestamp:
+
+        >>> cfg = DuringPredicateConfig(opens="adm", closes="dis", end_inclusive=False)
+        >>> add_during_predicate(data, "in_stay", cfg)["in_stay"].to_list()
+        [0, 1, 1, 0, 0, 0, 0, 0]
+
+        On calendar days, the evening of the discharge day is still inside, and so is the rest of Jan 9:
+
+        >>> cfg = DuringPredicateConfig(opens="adm", closes="dis", truncate="1d")
+        >>> add_during_predicate(data, "in_stay", cfg)["in_stay"].to_list()
+        [0, 1, 1, 1, 1, 1, 1, 0]
+    """
+    ts = pl.col("timestamp")
+    t = ts.dt.truncate(cfg.truncate) if cfg.truncate else ts
+    data = data.with_row_index("__during_row")
+    rows = data.filter(ts.is_not_null())
+    queries = rows.select("__during_row", "subject_id", t.alias("__during_t"))
+
+    def latest(column: str, inclusive: bool) -> pl.Series:
+        """The latest (floored) time of a ``column`` event before each row's time (or at it, if inclusive)."""
+        events = (
+            rows.filter(pl.col(column) > 0)
+            .select("subject_id", t.alias("__during_e"))
+            .unique(maintain_order=True)
+        )
+        # Both sides are sorted by time within each subject, which polars cannot check with `by`.
+        joined = queries.join_asof(
+            events,
+            left_on="__during_t",
+            right_on="__during_e",
+            by="subject_id",
+            strategy="backward",
+            allow_exact_matches=inclusive,
+            check_sortedness=False,
+        )
+        return joined["__during_e"]
+
+    opened = latest(cfg.opens, cfg.start_inclusive)
+    closed = latest(cfg.closes, not cfg.end_inclusive)
+    inside = opened.is_not_null() & (closed.is_null() | (closed < opened))
+
+    values = queries.select("__during_row").with_columns(inside.cast(PRED_CNT_TYPE).alias(name))
+    return (
+        data.drop(name, strict=False)
+        .join(values, on="__during_row", how="left", maintain_order="left")
+        .with_columns(pl.col(name).fill_null(0))
+        .drop("__during_row")
+    )
 
 
 def _counted_expr(of: str, columns: list[str]) -> pl.Expr:
@@ -1134,6 +1216,8 @@ def get_predicates_df(cfg: TaskExtractorConfig, data_config: DictConfig) -> pl.D
             )
         if isinstance(code, WithinPredicateConfig):
             data = add_within_predicate(data, name, code)
+        elif isinstance(code, DuringPredicateConfig):
+            data = add_during_predicate(data, name, code)
         else:
             data = data.with_columns(code.eval_expr().cast(PRED_CNT_TYPE).alias(name))
         logger.info(f"Added predicate column '{name}'.")
