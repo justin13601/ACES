@@ -83,6 +83,21 @@ These configs consist of the following four fields:
   like `code`, each value can also be a dictionary with a `regex` or an `any` key (e.g.,
   `text_value: {regex: "^1[4-9][0-9]/"}`).
 
+- `where`: An optional [dftly](https://github.com/mmcdermott/dftly) boolean expression over the columns of
+  a MEDS row, ANDed with the other criteria of this predicate, row by row (before rows are counted per
+  timestamp). It covers comparisons, ranges, arithmetic and string matching that `value_min`/`value_max` and
+  `other_cols` cannot express, e.g. a hemoglobin value between 11 and 14 reported in g/dL:
+
+  ```yaml
+  hb_normal_gdl:
+    code: {regex: ^LAB//51222//}
+    where: $numeric_value >= 11 and $numeric_value <= 14 and $unit == "g/dL"
+  ```
+
+  Columns are written as `$name`, and every column the expression reads must exist in the data. `where` is
+  only supported for MEDS data and needs the optional dependency dftly (Python 3.11+):
+  `pip install "es-aces[dftly]"`.
+
 A given observation will be gauged to satisfy or fail to satisfy this predicate in one of two ways, depending
 on its source format.
 
