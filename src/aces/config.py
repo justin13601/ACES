@@ -29,6 +29,11 @@ from .utils import parse_timedelta
 if TYPE_CHECKING:
     from collections import OrderedDict
 
+# A polars duration string such as "1d", "12h" or "1mo2w"; checked before polars sees it, because older polars
+# versions panic (pyo3 PanicException, not an Exception) on an invalid duration instead of raising.
+_POLARS_DURATION = re.compile(r"^(?:\d+(?:ns|us|ms|s|m|h|d|w|mo|q|y))+$")
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -493,6 +498,8 @@ class WithinPredicateConfig:
             raise ValueError(f"Within predicate max ({self.max}) must be >= min ({self.min}).")
         if self.truncate is not None:
             try:
+                if not isinstance(self.truncate, str) or not _POLARS_DURATION.match(self.truncate):
+                    raise ValueError(self.truncate)
                 pl.select(pl.lit(datetime(2000, 1, 1)).dt.truncate(self.truncate))
             except Exception as e:
                 raise ValueError(
