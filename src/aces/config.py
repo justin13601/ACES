@@ -692,6 +692,8 @@ class DuringPredicateConfig:
             )
         if self.truncate is not None:
             try:
+                if not isinstance(self.truncate, str) or not _POLARS_DURATION.match(self.truncate):
+                    raise ValueError(self.truncate)
                 pl.select(pl.lit(datetime(2000, 1, 1)).dt.truncate(self.truncate))
             except Exception as e:
                 raise ValueError(
