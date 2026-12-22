@@ -7,7 +7,7 @@ import dataclasses
 import logging
 import re
 from dataclasses import field
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -80,7 +80,7 @@ def polars_duration_error(value: Any) -> str | None:
 
 
 def _is_spec_key(definition: dict[str, Any], key: str) -> bool:
-    """Whether ``key`` in a raw predicate definition is a predicate form (e.g. ``within``) or a column filter.
+    """Whether ``key`` (``within``, ``during``) of a raw predicate definition is a predicate or a filter.
 
     A plain predicate's keys other than its fields filter MEDS columns of that name, so with ``code`` present
     the key is a column filter unless its value is a mapping no filter can be (filters are values,
@@ -88,6 +88,14 @@ def _is_spec_key(definition: dict[str, Any], key: str) -> bool:
     stays one.
 
     Examples:
+        >>> _is_spec_key({"during": {"opens": "a", "closes": "b"}}, "during")
+        True
+        >>> _is_spec_key({"code": "X", "during": "night"}, "during")
+        False
+        >>> _is_spec_key({"code": "X", "during": {"regex": "^ni"}}, "during")
+        False
+        >>> _is_spec_key({"code": "X", "during": {"opens": "a", "closes": "b"}}, "during")
+        True
         >>> _is_spec_key({"within": {"of": "a"}}, "within")
         True
         >>> _is_spec_key({"code": "X", "within": "night"}, "within")
@@ -615,7 +623,7 @@ def _derived_inputs(name: str, definition: Any) -> list[str] | None:
         return DerivedPredicateConfig(**definition).input_predicates
     if _is_spec_key(definition, "within"):
         return _parse_within(name, definition).input_predicates
-    if "during" in definition:
+    if _is_spec_key(definition, "during"):
         return _parse_during(name, definition).input_predicates
     return None
 
@@ -672,7 +680,8 @@ class DuringPredicateConfig:
         >>> DuringPredicateConfig(opens="admission", closes="discharge", truncate="daily")
         Traceback (most recent call last):
             ...
-        ValueError: During predicate truncate must be a polars duration string such as '1d'; got 'daily'.
+        ValueError: During predicate truncate must be a polars duration string such as '1d'; got 'daily',
+        not a polars duration string.
     """
 
     opens: str
@@ -690,16 +699,11 @@ class DuringPredicateConfig:
             raise ValueError(
                 f"During predicate 'opens' and 'closes' must differ; got '{self.opens}' for both."
             )
-        if self.truncate is not None:
-            try:
-                if not isinstance(self.truncate, str) or not _POLARS_DURATION.match(self.truncate):
-                    raise ValueError(self.truncate)
-                pl.select(pl.lit(datetime(2000, 1, 1)).dt.truncate(self.truncate))
-            except Exception as e:
-                raise ValueError(
-                    f"During predicate truncate must be a polars duration string such as '1d'; got "
-                    f"{self.truncate!r}."
-                ) from e
+        if self.truncate is not None and (error := polars_duration_error(self.truncate)) is not None:
+            raise ValueError(
+                f"During predicate truncate must be a polars duration string such as '1d'; got "
+                f"{self.truncate!r}, {error}."
+            )
 
     @property
     def input_predicates(self) -> list[str]:
@@ -1825,7 +1829,7 @@ class TaskExtractorConfig:
                             "configuration."
                         )
 
-                    # if nested_pred is a derived (within, during) predicate, unpack its inputs and add to stack
+                    # if nested_pred is derived (expr, within, during), unpack its inputs and add to stack
                     nested_inputs = _derived_inputs(nested_pred, all_predicates[nested_pred])
                     if nested_inputs is not None:
                         if nested_pred not in expanded:
@@ -1844,7 +1848,7 @@ class TaskExtractorConfig:
                 predicate_objs[n] = DerivedPredicateConfig(**p)
             elif isinstance(p, dict) and _is_spec_key(p, "within"):
                 predicate_objs[n] = _parse_within(n, p)
-            elif isinstance(p, dict) and "during" in p:
+            elif isinstance(p, dict) and _is_spec_key(p, "during"):
                 predicate_objs[n] = _parse_during(n, p)
             else:
                 if isinstance(p, str):

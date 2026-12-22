@@ -29,6 +29,8 @@ logger = logging.getLogger(__name__)
 NON_BIRTH_EVENTS_COLUMN = "non-birth events"
 # Temporary row key of a within predicate; a space keeps it apart from every predicate name (``\w+``).
 WITHIN_ROW_COLUMN = "within row"
+# Temporary row key of a during predicate; a space keeps it apart from every predicate name (``\w+``).
+DURING_ROW_COLUMN = "during row"
 
 
 def direct_load_plain_predicates(
@@ -790,9 +792,9 @@ def add_during_predicate(data: pl.DataFrame, name: str, cfg: DuringPredicateConf
     """
     ts = pl.col("timestamp")
     t = ts.dt.truncate(cfg.truncate) if cfg.truncate else ts
-    data = data.with_row_index("__during_row")
+    data = data.with_row_index(DURING_ROW_COLUMN)
     rows = data.filter(ts.is_not_null())
-    queries = rows.select("__during_row", "subject_id", t.alias("__during_t"))
+    queries = rows.select(DURING_ROW_COLUMN, "subject_id", t.alias("__during_t"))
 
     def latest(column: str, inclusive: bool) -> pl.Series:
         """The latest (floored) time of a ``column`` event before each row's time (or at it, if inclusive)."""
@@ -817,12 +819,12 @@ def add_during_predicate(data: pl.DataFrame, name: str, cfg: DuringPredicateConf
     closed = latest(cfg.closes, not cfg.end_inclusive)
     inside = opened.is_not_null() & (closed.is_null() | (closed < opened))
 
-    values = queries.select("__during_row").with_columns(inside.cast(PRED_CNT_TYPE).alias(name))
+    values = queries.select(DURING_ROW_COLUMN).with_columns(inside.cast(PRED_CNT_TYPE).alias(name))
     return (
         data.drop(name, strict=False)
-        .join(values, on="__during_row", how="left", maintain_order="left")
+        .join(values, on=DURING_ROW_COLUMN, how="left", maintain_order="left")
         .with_columns(pl.col(name).fill_null(0))
-        .drop("__during_row")
+        .drop(DURING_ROW_COLUMN)
     )
 
 

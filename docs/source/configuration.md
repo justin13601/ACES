@@ -208,7 +208,8 @@ Fields of `during`:
 - `start_inclusive`, `end_inclusive`: whether an event at the opening / closing timestamp is inside.
   Defaults: `true` (so a diagnosis timed at the discharge of its stay is inside the stay).
 - `truncate`: an optional polars duration (`1d`) to which every timestamp is floored first; with `1d`, events
-  anywhere on the admission or discharge day are inside, as with OMOP visit dates.
+  anywhere on the admission or discharge day are inside, as with OMOP visit dates. It must be more than zero
+  and at most about 292 years.
 
 Semantics: at an event at time `t`, the predicate is 1 if the latest `opens` event at or before `t` is later
 than the latest `closes` event before `t` (the inclusivity flags turn "at or before" into "before" and vice
@@ -218,6 +219,9 @@ evaluated per `(subject_id, timestamp)` row, only at rows that exist, and is 0 o
 `and(event, ...)` its value does not depend on which other rows exist; used on its own (as the trigger, the label
 or in `has`), or as an input of another `during` predicate, it makes ACES keep every row for that task (no
 pruning). Window summaries count `during` columns, and predicates derived from them, over the rows that exist.
+
+A plain predicate can still filter a MEDS column named `during`, as any other extra column: with `code` present,
+`during: night` or `during: {regex: ...}` is a column filter, not a `during` predicate.
 
 ______________________________________________________________________
 

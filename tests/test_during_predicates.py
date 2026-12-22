@@ -239,3 +239,55 @@ def test_bare_during_predicate_is_not_pruned(tmp_path, shard):
     pruned, got = _run(tmp_path, shard, BARE_TASK, prune=True)
     assert pruned.height == full.height
     assert got.equals(expected)
+
+
+@pytest.mark.parametrize("name", ["__during_row", "__during_t", "__during_e"])
+def test_any_predicate_name_works(name):
+    """The temporary row key cannot collide with a predicate name, as output or as input."""
+    data = pl.DataFrame(
+        {
+            "subject_id": [1, 1, 1],
+            "timestamp": [T0, T0 + timedelta(days=1), T0 + timedelta(days=2)],
+            "adm": [1, 0, 0],
+            "dis": [0, 0, 1],
+        }
+    )
+    cfg = DuringPredicateConfig(opens="adm", closes="dis")
+    assert add_during_predicate(data, name, cfg)[name].to_list() == [1, 1, 1]
+    renamed = data.rename({"dis": name})
+    cfg = DuringPredicateConfig(opens="adm", closes=name)
+    assert add_during_predicate(renamed, "in_stay", cfg)["in_stay"].to_list() == [1, 1, 1]
+
+
+@pytest.mark.parametrize(
+    "truncate,reason",
+    [
+        ("0d", "a zero duration"),
+        ("00h0m", "a zero duration"),
+        ("\uff11d", "not a polars duration string"),
+        ("1d\n", "not a polars duration string"),
+        ("99999999999999999999d", "longer than polars can represent"),
+        ("9223372036854775807d", "longer than polars can represent"),
+    ],
+)
+def test_truncate_rejected_before_polars(truncate, reason):
+    """Polars 1.30 panics on these (a BaseException); newer versions accept some and truncate wrongly."""
+    with pytest.raises(ValueError, match=reason):
+        DuringPredicateConfig(opens="adm", closes="dis", truncate=truncate)
+
+
+def test_during_column_filter_stays_a_plain_predicate(tmp_path):
+    """A filter on a MEDS column named ``during`` keeps working as it did before during predicates."""
+    cfg = _load(
+        tmp_path,
+        """
+predicates:
+  night_hr: {code: HR, during: night}
+  night_bp: {code: BP, during: {regex: "^ni"}}
+  x: {expr: "or(night_hr, night_bp)"}
+trigger: x
+windows: {}
+""",
+    )
+    assert cfg.predicates["night_hr"].other_cols == {"during": "night"}
+    assert cfg.predicates["night_bp"].other_cols == {"during": {"regex": "^ni"}}
