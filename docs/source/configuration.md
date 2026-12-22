@@ -138,6 +138,64 @@ accepted operations that can be applied to other predicates, containing precisel
 > Currently, `and`'s and `or`'s cannot be nested. Upon user request, we may support further advanced
 > analytic operations over predicates.
 
+#### {py:class}`aces.config.WithinPredicateConfig`: Counts of Another Predicate Around Each Event
+
+A `within` predicate is true at an event when another predicate occurs a given number of times in a window
+relative to that event's timestamp. Combined with the event in `and(...)`, it qualifies that event, e.g. "a heart
+failure diagnosis confirmed by another one within a year", "a diagnosis with no type 1 diabetes recorded before
+it", or "a diagnosis at age 18 or older". This differs from a window constraint (`has`), which is anchored at the
+trigger or a window boundary: a `within` predicate is anchored at every event, so it can qualify the label event
+anywhere in the target window.
+
+```yaml
+predicates:
+  hf: {code: {regex: ^DIAGNOSIS//ICD//10CM//I50}}
+  t1dm: {code: {regex: ^DIAGNOSIS//ICD//10CM//E10}}
+  birth: {code: MEDS_BIRTH}
+  hf_again_within_1y:
+    within: {of: hf, start: 1d, end: 365d} # at least 1 (the default) other hf 1-365 days later
+  no_t1dm_before:
+    within: {of: t1dm, start: null, end: 0d, max: 0} # none on or before the event
+  adult:
+    within: {of: birth, start: null, end: -6570d, truncate: 1y} # YEAR(event) - YEAR(birth) >= 18
+  hf_confirmed: {expr: 'and(hf, hf_again_within_1y, no_t1dm_before, adult)'}
+```
+
+Fields of `within`:
+
+- `of` (required): the predicate counted: a plain or derived predicate, another `within` predicate, or one
+  of `_ANY_EVENT`, `_RECORD_START`, `_RECORD_END`. It cannot be a static predicate (use `and(...)`).
+- `start`, `end`: the window bounds relative to the event's timestamp `t`, as durations with an optional
+  leading `-` (`-30d`, `1d 12h`, `0d`), or `null` for no bound. Defaults: `null`.
+- `start_inclusive`, `end_inclusive`: whether an `of` event exactly at `t + start` / `t + end` counts.
+  Defaults: `true`.
+- `min`, `max`: the predicate is true when the count is in `[min, max]`. `min` defaults to 1, or to 0 when
+  `max` is given (`max: 0` alone means "absent"); `max` defaults to no upper bound.
+- `truncate`: an optional [polars duration](https://docs.pola.rs/api/python/stable/reference/expressions/api/polars.Expr.dt.truncate.html)
+  (`1d`, `1h`, `1y`) to which every timestamp, the event's and the counted ones', is floored first. With
+  `truncate: 1d`, `start: -1d, end: 1d` means the previous, same or next calendar day (OMOP-style dates). It
+  must be more than zero and at most about 292 years.
+
+Semantics:
+
+1. The count sums the `of` column over the subject's rows in the window: plain predicates count matching
+   measurements (two rows at one timestamp count twice), derived predicates count timestamps (they are 0/1),
+   and `_ANY_EVENT` counts timestamps with an event other than `MEDS_BIRTH`.
+2. If the window contains `t` (e.g. `start: null, end: 0d`), the event's own `of` count is included; use
+   `end: 0d, end_inclusive: false` for "strictly before".
+3. Like the other derived predicates, it is evaluated per `(subject_id, timestamp)` row, after the plain
+   predicates and before the windows, and only at rows that exist; null-time (static) rows get 0. A zero-length
+   window (`start == end`) needs both bounds inclusive; `start > end` and `min: 0` without `max` (always true)
+   are rejected.
+4. Used inside `and(event, ...)`, it is non-zero only at that event's rows and the result does not depend on
+   which other rows exist. Used on its own (as the trigger, the label or in `has`), it is evaluated at every
+   row, including rows that match no predicate, so ACES does not prune such rows for that task (nor when it is
+   counted by another `within` predicate). Window summaries still list every predicate column; for `within`
+   columns, and predicates derived from them, those counts are counts of the rows that exist.
+
+A plain predicate can still filter a MEDS column named `within`, as any other extra column: with `code` present,
+`within: night` or `within: {regex: ...}` is a column filter, not a `within` predicate.
+
 ______________________________________________________________________
 
 ### Events: {py:class}`aces.config.EventConfig`

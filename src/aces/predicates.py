@@ -9,7 +9,7 @@ import polars as pl
 from omegaconf import DictConfig
 from polars.exceptions import ColumnNotFoundError
 
-from .config import PlainPredicateConfig, TaskExtractorConfig
+from .config import DerivedPredicateConfig, PlainPredicateConfig, TaskExtractorConfig, WithinPredicateConfig
 from .types import (
     ANY_EVENT_COLUMN,
     END_OF_RECORD_KEY,
@@ -21,6 +21,8 @@ logger = logging.getLogger(__name__)
 
 # Predicate names are word characters only, so this column name cannot clash with a predicate.
 NON_BIRTH_EVENTS_COLUMN = "non-birth events"
+# Temporary row key of a within predicate; a space keeps it apart from every predicate name (``\w+``).
+WITHIN_ROW_COLUMN = "within row"
 
 
 def direct_load_plain_predicates(
@@ -660,6 +662,11 @@ def _special_predicates(cfg: TaskExtractorConfig) -> list[str]:
         and cfg.trigger.predicate not in special_predicates
     ):
         special_predicates.append(cfg.trigger.predicate)
+    # A within predicate counting a special predicate needs it (for _ANY_EVENT: the non-birth event counts).
+    special = (ANY_EVENT_COLUMN, START_OF_RECORD_KEY, END_OF_RECORD_KEY)
+    for p in cfg.predicates.values():
+        if isinstance(p, WithinPredicateConfig) and p.of in special and p.of not in special_predicates:
+            special_predicates.append(p.of)
     return special_predicates
 
 
@@ -707,19 +714,144 @@ def _unmatched_events_can_match(cfg: TaskExtractorConfig) -> bool:
     derived = cfg.derived_predicates
     # Mirrors the condition under which ``get_predicates_df`` broadcasts static values.
     broadcast = any(static & set(d.input_predicates) for d in derived.values())
+    # Within predicates look at other rows, so they can be non-zero at an unmatched row.
+    relative = {name for name, d in derived.items() if not isinstance(d, DerivedPredicateConfig)}
 
-    row = pl.DataFrame({p: [int(broadcast and p in static)] for p in cfg.plain_predicates})
-    for name, d in derived.items():  # topological order, as in ``get_predicates_df``
-        row = row.with_columns(d.eval_expr().cast(PRED_CNT_TYPE).alias(name))
+    def synthetic_row(relative_value: int) -> pl.DataFrame:
+        row = pl.DataFrame({p: [int(broadcast and p in static)] for p in cfg.plain_predicates})
+        for name, d in derived.items():  # topological order, as in ``get_predicates_df``
+            expr = pl.lit(relative_value) if name in relative else d.eval_expr()
+            row = row.with_columns(expr.cast(PRED_CNT_TYPE).alias(name))
+        return row
+
+    row = synthetic_row(0)
     if any(row[name].item() > 0 for name in derived):
         return True
 
-    if not broadcast:
-        return False
     used = {cfg.trigger.predicate, cfg.trigger.until}
     for window in cfg.windows.values():
         used |= window.referenced_predicates | {window.label}
+    if relative:
+        # With every within column at 1, no predicate the task uses, and none that a within predicate reads,
+        # may be non-zero: ``and(event, in_stay)`` is 0; a bare ``in_stay`` or ``or(event, in_stay)`` is not.
+        row = synthetic_row(1)
+        read = {i for name in relative for i in derived[name].input_predicates}
+        if any(name in row.columns and row[name].item() > 0 for name in (used | read) - {None}):
+            return True
+
+    if not broadcast:
+        return False
     return bool(static & used)
+
+
+def _counted_expr(of: str, columns: list[str]) -> pl.Expr:
+    """The per-row count a within predicate sums for ``of``: the predicate's own column, or the value the
+    special predicate ``of`` takes at that row (as ``get_predicates_df`` computes it)."""
+    ts = pl.col("timestamp")
+    if of == ANY_EVENT_COLUMN:
+        # For MEDS data, a timestamp with only a MEDS_BIRTH row is not an event (issue #168).
+        return (pl.col(NON_BIRTH_EVENTS_COLUMN) > 0) if NON_BIRTH_EVENTS_COLUMN in columns else pl.lit(True)
+    if of == START_OF_RECORD_KEY:
+        return ts == ts.min().over("subject_id")
+    if of == END_OF_RECORD_KEY:
+        return ts == ts.max().over("subject_id")
+    return pl.col(of)
+
+
+def add_within_predicate(data: pl.DataFrame, name: str, cfg: WithinPredicateConfig) -> pl.DataFrame:
+    """Adds the column ``name`` of a within predicate to a predicates dataframe sorted by subject and
+    timestamp.
+
+    At each row with a timestamp ``t``, the predicate counts ``cfg.of`` over the subject's rows whose
+    timestamp is in ``[t + start, t + end]`` (bounds per ``cfg``, after flooring every timestamp to
+    ``cfg.truncate`` if set) and is 1 if the count is in ``[min, max]``. Null-time rows get 0. Rows and their
+    order are unchanged.
+
+    Examples:
+        >>> from datetime import datetime
+        >>> data = pl.DataFrame({
+        ...     "subject_id": [1, 1, 1, 1, 1, 2, 2],
+        ...     "timestamp": [None, datetime(2020, 1, 1), datetime(2020, 1, 2, 12), datetime(2020, 1, 5),
+        ...                   datetime(2020, 1, 30), datetime(2020, 1, 1), datetime(2020, 1, 3)],
+        ...     "hf": [0, 1, 2, 0, 1, 1, 0],
+        ... })
+
+        Another ``hf`` 1 to 30 days after the row (the row itself does not count):
+
+        >>> cfg = WithinPredicateConfig(of="hf", start="1d", end="30d")
+        >>> add_within_predicate(data, "hf_again", cfg)["hf_again"].to_list()
+        [0, 1, 1, 1, 0, 0, 0]
+
+        At least 3 ``hf`` events (counted per row: two at Jan 2) on or before the row:
+
+        >>> cfg = WithinPredicateConfig(of="hf", start=None, end="0d", min=3)
+        >>> add_within_predicate(data, "hf_3", cfg)["hf_3"].to_list()
+        [0, 0, 1, 1, 1, 0, 0]
+
+        No ``hf`` strictly before the row, i.e. the row is the subject's first ``hf`` (or before it):
+
+        >>> cfg = WithinPredicateConfig(of="hf", end="0d", end_inclusive=False, max=0)
+        >>> add_within_predicate(data, "first_hf", cfg)["first_hf"].to_list()
+        [0, 1, 0, 0, 0, 1, 0]
+
+        On calendar days: an ``hf`` on the same or the next day (Jan 2 12:00 is "the next day" of Jan 1):
+
+        >>> cfg = WithinPredicateConfig(of="hf", start="0d", end="1d", truncate="1d")
+        >>> add_within_predicate(data, "hf_day", cfg)["hf_day"].to_list()
+        [0, 1, 1, 0, 1, 1, 0]
+    """
+    ts = pl.col("timestamp")
+    t = ts.dt.truncate(cfg.truncate) if cfg.truncate else ts
+    data = data.with_row_index(WITHIN_ROW_COLUMN)
+    rows = data.filter(ts.is_not_null())
+
+    # One row per (subject, floored time) with the running count of `of` up to and including that time.
+    counted = (
+        rows.select(
+            "subject_id",
+            t.alias("__within_t"),
+            _counted_expr(cfg.of, data.columns).cast(PRED_CNT_TYPE).fill_null(0).alias("__within_n"),
+        )
+        .group_by("subject_id", "__within_t", maintain_order=True)
+        .agg(pl.col("__within_n").sum())
+        .with_columns(pl.col("__within_n").cum_sum().over("subject_id").alias("__within_cum"))
+        .select("subject_id", "__within_t", "__within_cum")
+    )
+    queries = rows.select(WITHIN_ROW_COLUMN, "subject_id", t.alias("__within_q"))
+
+    def cumulative_at(offset, inclusive: bool) -> pl.Series:
+        """The running count at ``t + offset``: events at exactly that time count iff ``inclusive``."""
+        # Both sides are sorted by time within each subject, which polars cannot check with `by`.
+        joined = queries.with_columns(pl.col("__within_q") + offset).join_asof(
+            counted,
+            left_on="__within_q",
+            right_on="__within_t",
+            by="subject_id",
+            strategy="backward",
+            allow_exact_matches=inclusive,
+            check_sortedness=False,
+        )
+        return joined["__within_cum"].fill_null(0)
+
+    if cfg.end_offset is None:
+        totals = counted.group_by("subject_id").agg(pl.col("__within_cum").last())
+        upper = queries.join(totals, on="subject_id", how="left", maintain_order="left")["__within_cum"]
+        upper = upper.fill_null(0)
+    else:
+        upper = cumulative_at(cfg.end_offset, cfg.end_inclusive)
+    lower = 0 if cfg.start_offset is None else cumulative_at(cfg.start_offset, not cfg.start_inclusive)
+    n = upper - lower
+    hit = n >= cfg.min
+    if cfg.max is not None:
+        hit = hit & (n <= cfg.max)
+
+    values = queries.select(WITHIN_ROW_COLUMN).with_columns(hit.cast(PRED_CNT_TYPE).alias(name))
+    return (
+        data.drop(name, strict=False)
+        .join(values, on=WITHIN_ROW_COLUMN, how="left", maintain_order="left")
+        .with_columns(pl.col(name).fill_null(0))
+        .drop(WITHIN_ROW_COLUMN)
+    )
 
 
 def get_predicates_df(cfg: TaskExtractorConfig, data_config: DictConfig) -> pl.DataFrame:
@@ -1000,7 +1132,10 @@ def get_predicates_df(cfg: TaskExtractorConfig, data_config: DictConfig) -> pl.D
                     for static_var in static_variables
                 ]
             )
-        data = data.with_columns(code.eval_expr().cast(PRED_CNT_TYPE).alias(name))
+        if isinstance(code, WithinPredicateConfig):
+            data = add_within_predicate(data, name, code)
+        else:
+            data = data.with_columns(code.eval_expr().cast(PRED_CNT_TYPE).alias(name))
         logger.info(f"Added predicate column '{name}'.")
         predicate_cols.append(name)
 
