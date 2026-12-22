@@ -9,6 +9,8 @@ from pathlib import Path
 import polars as pl
 import pytest
 
+from aces.label_timing import LABEL_TIMING_COLUMNS
+
 from .test_other_meds import MEDS_SHARDS
 from .utils import needs_working_cli, run_command
 
@@ -108,11 +110,13 @@ def test_long_window_stats_line_up_with_the_labels():
         labels, stats = pl.read_parquet(labels_fp), pl.read_parquet(stats_fp)
 
     assert len(labels) > 0
-    assert stats.columns[:6] == [
+    # The label timing columns describe the sample, so they repeat on each of its rows like the other keys.
+    assert stats.columns[:9] == [
         "subject_id",
         "prediction_time",
         "boolean_value",
         "trigger",
+        *LABEL_TIMING_COLUMNS,
         "node",
         "window",
     ]
@@ -167,6 +171,7 @@ def test_window_stats_stay_wide_by_default_and_are_written_for_direct_predicates
         "boolean_value",
         "trigger",
         *[f"{n}_summary" for n in NODES],
+        *LABEL_TIMING_COLUMNS,
     ]
     assert set(direct_stats["node"]) == set(NODES)
 
