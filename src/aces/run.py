@@ -15,6 +15,7 @@ from meds import LabelSchema
 from omegaconf import DictConfig, OmegaConf
 
 from . import config, predicates, query
+from .label_timing import LABEL_TIMING_COLUMNS, add_label_timing
 from .node_stats import NodeStatsWriter
 from .window_stats import window_stats_long
 
@@ -32,6 +33,12 @@ MEDS_LABEL_OPTIONAL_TYPES = {
     LabelSchema.float_value_name: pl.Float64,
     LabelSchema.categorical_value_name: pl.String,
 }
+
+#: Whether the installed MEDS label schema has the label timing columns (``meds`` with
+#: Medical-Event-Data-Standard/meds#115). Without them, the columns are dropped like any other extra column.
+LABEL_TIMING_SUPPORTED = all(hasattr(LabelSchema, f"{c}_name") for c in LABEL_TIMING_COLUMNS)
+if LABEL_TIMING_SUPPORTED:  # pragma: no cover - depends on the installed meds
+    MEDS_LABEL_OPTIONAL_TYPES.update({c: pl.Duration("us") for c in LABEL_TIMING_COLUMNS})
 
 
 def get_and_validate_label_schema(df: pl.DataFrame) -> pa.Table:
@@ -102,11 +109,25 @@ def get_and_validate_label_schema(df: pl.DataFrame) -> pa.Table:
     for col, dtype in MEDS_LABEL_OPTIONAL_TYPES.items():
         if col in schema and schema[col] != dtype:
             df = df.with_columns(pl.col(col).cast(dtype, strict=False))
-        elif col not in schema:
+        elif col not in schema and col not in LABEL_TIMING_COLUMNS:  # timing columns are left out when absent
             df = df.with_columns(pl.lit(None, dtype=dtype).alias(col))
 
+    unsupported_timing = [
+        c for c in LABEL_TIMING_COLUMNS if c in schema and c not in MEDS_LABEL_OPTIONAL_TYPES
+    ]
+    if unsupported_timing:
+        logger.info(
+            "The installed meds label schema has no label timing columns; leaving them out. Install a meds "
+            "release with them to keep them."
+        )
+        df = df.drop(unsupported_timing)
+
     extra_cols = [
-        c for c in schema if c not in MEDS_LABEL_MANDATORY_TYPES and c not in MEDS_LABEL_OPTIONAL_TYPES
+        c
+        for c in schema
+        if c not in MEDS_LABEL_MANDATORY_TYPES
+        and c not in MEDS_LABEL_OPTIONAL_TYPES
+        and c not in unsupported_timing
     ]
     if extra_cols:
         err_cols_str = "\n".join(f"  - {c}" for c in extra_cols)
@@ -187,6 +208,10 @@ def main(cfg: DictConfig) -> None:  # pragma: no cover
     os.makedirs(os.path.dirname(cfg.output_filepath), exist_ok=True)
 
     if cfg.data.standard.lower() == "meds":
+        # Only when the timing can be kept: in the label file (a meds with the columns) or the window stats.
+        # Empty results get the (null) columns too, so every shard of a cohort has the same schema.
+        if LABEL_TIMING_SUPPORTED or cfg.window_stats_dir:
+            result = add_label_timing(result, predicates_df, task_cfg)
         for in_col, out_col in [
             ("subject_id", LabelSchema.subject_id_name),
             ("index_timestamp", LabelSchema.prediction_time_name),

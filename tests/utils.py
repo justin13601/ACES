@@ -10,6 +10,7 @@ import polars as pl
 import pytest
 from polars.testing import assert_frame_equal
 
+from aces.label_timing import LABEL_TIMING_COLUMNS
 from aces.run import HYDRA_ARGPARSE_ISSUE_URL
 
 logger = logging.getLogger(__name__)
@@ -188,6 +189,11 @@ def cli_test(
                     assert want_fp.is_file(), f"Expected {out_shard} to exist."
 
                     got_df = pl.read_parquet(want_fp)
+                    # The label timing columns, written when the installed meds has them, are checked in
+                    # test_label_timing.py; an expected output that leaves them out does not compare them.
+                    got_df = got_df.drop(
+                        [c for c in LABEL_TIMING_COLUMNS if c not in want_df.columns], strict=False
+                    )
                     assert_df_equal(
                         want_df, got_df, f"Data mismatch for shard '{out_shard}':\n{want_df}\n{got_df}"
                     )
