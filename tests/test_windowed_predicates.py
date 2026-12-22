@@ -398,3 +398,55 @@ windows:
     assert pruned.height < full.height
     keys = ["subject_id", "trigger", "index_timestamp", "label"]
     assert got.select(keys).equals(expected.select(keys))
+
+
+@pytest.mark.parametrize("name", ["__within_row", "__within_t", "__within_n", "__within_cum", "__within_q"])
+def test_any_predicate_name_works(name):
+    """The temporary row key cannot collide with a predicate name, as output or as input."""
+    data = pl.DataFrame(
+        {
+            "subject_id": [1, 1, 1],
+            "timestamp": [T0, T0 + timedelta(days=1), T0 + timedelta(days=2)],
+            "hf": [1, 0, 0],
+        }
+    )
+    cfg = WithinPredicateConfig(of="hf", start="0d", end="1d")
+    want = add_within_predicate(data, "near_hf", cfg)["near_hf"].to_list()
+    assert add_within_predicate(data, name, cfg)[name].to_list() == want
+    renamed = data.rename({"hf": name})
+    cfg = WithinPredicateConfig(of=name, start="0d", end="1d")
+    assert add_within_predicate(renamed, "near_hf", cfg)["near_hf"].to_list() == want
+
+
+@pytest.mark.parametrize(
+    "truncate,reason",
+    [
+        ("0d", "a zero duration"),
+        ("00h0m", "a zero duration"),
+        ("\uff11d", "not a polars duration string"),
+        ("1d\n", "not a polars duration string"),
+        ("99999999999999999999d", "longer than polars can represent"),
+        ("9223372036854775807d", "longer than polars can represent"),
+    ],
+)
+def test_truncate_rejected_before_polars(truncate, reason):
+    """Polars 1.30 panics on these (a BaseException); newer versions accept some and truncate wrongly."""
+    with pytest.raises(ValueError, match=reason):
+        WithinPredicateConfig(of="hf", truncate=truncate)
+
+
+def test_within_column_filter_stays_a_plain_predicate(tmp_path):
+    """A filter on a MEDS column named ``within`` keeps working as it did before within predicates."""
+    cfg = _load(
+        tmp_path,
+        """
+predicates:
+  a: {code: HR, within: night}
+  b: {code: BP, within: {regex: "^ni"}}
+  x: {expr: "or(a, b)"}
+trigger: x
+windows: {}
+""",
+    )
+    assert cfg.predicates["a"].other_cols == {"within": "night"}
+    assert cfg.predicates["b"].other_cols == {"within": {"regex": "^ni"}}

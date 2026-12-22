@@ -157,7 +157,8 @@ Fields of `within`:
   `max` is given (`max: 0` alone means "absent"); `max` defaults to no upper bound.
 - `truncate`: an optional [polars duration](https://docs.pola.rs/api/python/stable/reference/expressions/api/polars.Expr.dt.truncate.html)
   (`1d`, `1h`, `1y`) to which every timestamp, the event's and the counted ones', is floored first. With
-  `truncate: 1d`, `start: -1d, end: 1d` means the previous, same or next calendar day (OMOP-style dates).
+  `truncate: 1d`, `start: -1d, end: 1d` means the previous, same or next calendar day (OMOP-style dates). It
+  must be more than zero and at most about 292 years.
 
 Semantics:
 
@@ -175,6 +176,9 @@ Semantics:
    row, including rows that match no predicate, so ACES does not prune such rows for that task (nor when it is
    counted by another `within` predicate). Window summaries still list every predicate column; for `within`
    columns, and predicates derived from them, those counts are counts of the rows that exist.
+
+A plain predicate can still filter a MEDS column named `within`, as any other extra column: with `code` present,
+`within: night` or `within: {regex: ...}` is a column filter, not a `within` predicate.
 
 ______________________________________________________________________
 

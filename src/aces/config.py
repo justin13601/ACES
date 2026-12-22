@@ -7,7 +7,7 @@ import dataclasses
 import logging
 import re
 from dataclasses import field
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -29,9 +29,82 @@ from .utils import parse_timedelta
 if TYPE_CHECKING:
     from collections import OrderedDict
 
-# A polars duration string such as "1d", "12h" or "1mo2w"; checked before polars sees it, because older polars
-# versions panic (pyo3 PanicException, not an Exception) on an invalid duration instead of raising.
-_POLARS_DURATION = re.compile(r"^(?:\d+(?:ns|us|ms|s|m|h|d|w|mo|q|y))+$")
+# A polars duration string such as "1d", "12h" or "1mo2w", parsed here and never handed to polars unchecked:
+# polars 1.30 panics (pyo3 PanicException, not an Exception) on a malformed, zero or overflowing duration, and
+# newer versions take a zero duration as no truncation and an overflowing one with wrong results.
+_DURATION_PART = r"([0-9]+)(ns|us|ms|mo|s|m|h|d|w|q|y)"
+_POLARS_DURATION = re.compile(f"(?:{_DURATION_PART})+")
+# The longest each unit can be, in nanoseconds; polars keeps a duration in 64-bit nanoseconds.
+_DURATION_UNIT_NS = {
+    "ns": 1,
+    "us": 10**3,
+    "ms": 10**6,
+    "s": 10**9,
+    "m": 60 * 10**9,
+    "h": 3600 * 10**9,
+    "d": 86400 * 10**9,
+    "w": 7 * 86400 * 10**9,
+    "mo": 31 * 86400 * 10**9,
+    "q": 92 * 86400 * 10**9,
+    "y": 366 * 86400 * 10**9,
+}
+
+
+def polars_duration_error(value: Any) -> str | None:
+    """Why ``value`` is not a usable polars truncation duration, or ``None`` if it is.
+
+    It must be a string of ASCII-digit counts and polars units (``ns``, ``us``, ``ms``, ``s``, ``m``, ``h``,
+    ``d``, ``w``, ``mo``, ``q``, ``y``), not zero, and at most about 292 years, which is what fits in polars'
+    64-bit nanoseconds.
+
+    Examples:
+        >>> [polars_duration_error(v) for v in ["1d", "12h", "1mo2w", "0d1h", "290y"]]
+        [None, None, None, None, None]
+        >>> polars_duration_error("daily")
+        'not a polars duration string'
+        >>> polars_duration_error("1d\\n"), polars_duration_error("\\uff11d"), polars_duration_error(1)
+        ('not a polars duration string', 'not a polars duration string', 'not a polars duration string')
+        >>> polars_duration_error("0d"), polars_duration_error("00h0m")
+        ('a zero duration', 'a zero duration')
+        >>> polars_duration_error("99999999999999999999d")
+        'longer than polars can represent (about 292 years)'
+    """
+    if not isinstance(value, str) or _POLARS_DURATION.fullmatch(value) is None:
+        return "not a polars duration string"
+    total_ns = sum(int(n) * _DURATION_UNIT_NS[unit] for n, unit in re.findall(_DURATION_PART, value))
+    if total_ns == 0:
+        return "a zero duration"
+    if total_ns >= 2**63:
+        return "longer than polars can represent (about 292 years)"
+    return None
+
+
+def _is_spec_key(definition: dict[str, Any], key: str) -> bool:
+    """Whether ``key`` in a raw predicate definition is a predicate form (e.g. ``within``) or a column filter.
+
+    A plain predicate's keys other than its fields filter MEDS columns of that name, so with ``code`` present
+    the key is a column filter unless its value is a mapping no filter can be (filters are values,
+    ``{regex: ...}`` or ``{any: [...]}``). Every definition that was a plain predicate before the key existed
+    stays one.
+
+    Examples:
+        >>> _is_spec_key({"within": {"of": "a"}}, "within")
+        True
+        >>> _is_spec_key({"code": "X", "within": "night"}, "within")
+        False
+        >>> _is_spec_key({"code": "X", "within": {"regex": "^ni"}}, "within")
+        False
+        >>> _is_spec_key({"code": "X", "within": {"of": "a"}}, "within")
+        True
+        >>> _is_spec_key({"code": "X"}, "within")
+        False
+    """
+    if key not in definition:
+        return False
+    if "code" not in definition:
+        return True
+    value = definition[key]
+    return isinstance(value, dict) and not set(value) <= {"regex", "any"}
 
 
 logger = logging.getLogger(__name__)
@@ -452,7 +525,7 @@ class WithinPredicateConfig:
         Traceback (most recent call last):
             ...
         ValueError: Within predicate truncate must be a polars duration string such as '1d' or '1y'; got
-        'fortnight'.
+        'fortnight', not a polars duration string.
         >>> WithinPredicateConfig(of="")
         Traceback (most recent call last):
             ...
@@ -496,16 +569,11 @@ class WithinPredicateConfig:
             raise ValueError("Within predicate with min=0 and no max is always true.")
         if self.max is not None and self.max < self.min:
             raise ValueError(f"Within predicate max ({self.max}) must be >= min ({self.min}).")
-        if self.truncate is not None:
-            try:
-                if not isinstance(self.truncate, str) or not _POLARS_DURATION.match(self.truncate):
-                    raise ValueError(self.truncate)
-                pl.select(pl.lit(datetime(2000, 1, 1)).dt.truncate(self.truncate))
-            except Exception as e:
-                raise ValueError(
-                    "Within predicate truncate must be a polars duration string such as '1d' or '1y'; got "
-                    f"{self.truncate!r}."
-                ) from e
+        if self.truncate is not None and (error := polars_duration_error(self.truncate)) is not None:
+            raise ValueError(
+                "Within predicate truncate must be a polars duration string such as '1d' or '1y'; got "
+                f"{self.truncate!r}, {error}."
+            )
 
     @property
     def input_predicates(self) -> list[str]:
@@ -539,7 +607,7 @@ def _derived_inputs(name: str, definition: Any) -> list[str] | None:
         return None
     if "expr" in definition:
         return DerivedPredicateConfig(**definition).input_predicates
-    if "within" in definition:
+    if _is_spec_key(definition, "within"):
         return _parse_within(name, definition).input_predicates
     return None
 
@@ -1670,7 +1738,7 @@ class TaskExtractorConfig:
         for n, p in predicates_to_parse.items():
             if "expr" in p:
                 predicate_objs[n] = DerivedPredicateConfig(**p)
-            elif isinstance(p, dict) and "within" in p:
+            elif isinstance(p, dict) and _is_spec_key(p, "within"):
                 predicate_objs[n] = _parse_within(n, p)
             else:
                 if isinstance(p, str):

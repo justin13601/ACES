@@ -21,6 +21,8 @@ logger = logging.getLogger(__name__)
 
 # Predicate names are word characters only, so this column name cannot clash with a predicate.
 NON_BIRTH_EVENTS_COLUMN = "non-birth events"
+# Temporary row key of a within predicate; a space keeps it apart from every predicate name (``\w+``).
+WITHIN_ROW_COLUMN = "within row"
 
 
 def direct_load_plain_predicates(
@@ -800,7 +802,7 @@ def add_within_predicate(data: pl.DataFrame, name: str, cfg: WithinPredicateConf
     """
     ts = pl.col("timestamp")
     t = ts.dt.truncate(cfg.truncate) if cfg.truncate else ts
-    data = data.with_row_index("__within_row")
+    data = data.with_row_index(WITHIN_ROW_COLUMN)
     rows = data.filter(ts.is_not_null())
 
     # One row per (subject, floored time) with the running count of `of` up to and including that time.
@@ -815,7 +817,7 @@ def add_within_predicate(data: pl.DataFrame, name: str, cfg: WithinPredicateConf
         .with_columns(pl.col("__within_n").cum_sum().over("subject_id").alias("__within_cum"))
         .select("subject_id", "__within_t", "__within_cum")
     )
-    queries = rows.select("__within_row", "subject_id", t.alias("__within_q"))
+    queries = rows.select(WITHIN_ROW_COLUMN, "subject_id", t.alias("__within_q"))
 
     def cumulative_at(offset, inclusive: bool) -> pl.Series:
         """The running count at ``t + offset``: events at exactly that time count iff ``inclusive``."""
@@ -843,12 +845,12 @@ def add_within_predicate(data: pl.DataFrame, name: str, cfg: WithinPredicateConf
     if cfg.max is not None:
         hit = hit & (n <= cfg.max)
 
-    values = queries.select("__within_row").with_columns(hit.cast(PRED_CNT_TYPE).alias(name))
+    values = queries.select(WITHIN_ROW_COLUMN).with_columns(hit.cast(PRED_CNT_TYPE).alias(name))
     return (
         data.drop(name, strict=False)
-        .join(values, on="__within_row", how="left", maintain_order="left")
+        .join(values, on=WITHIN_ROW_COLUMN, how="left", maintain_order="left")
         .with_columns(pl.col(name).fill_null(0))
-        .drop("__within_row")
+        .drop(WITHIN_ROW_COLUMN)
     )
 
 
