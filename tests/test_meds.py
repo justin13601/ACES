@@ -10,6 +10,8 @@ import pyarrow as pa
 from meds import DataSchema, LabelSchema
 from yaml import load as load_yaml
 
+from aces.label_timing import LABEL_TIMING_COLUMNS
+
 from .utils import (
     assert_df_equal,
     cli_test,
@@ -608,7 +610,8 @@ def test_meds_window_storage():
                 out_shard = want_fp.relative_to(cohort_dir)
                 assert want_fp.is_file(), f"Expected {out_shard} to exist."
 
-                got_df = pl.read_parquet(want_fp)
+                # Written when the installed meds has them; test_label_timing.py checks them.
+                got_df = pl.read_parquet(want_fp).drop(LABEL_TIMING_COLUMNS, strict=False)
                 assert_df_equal(
                     want_df, got_df, f"Data mismatch for shard '{out_shard}':\n{want_df}\n{got_df}"
                 )
@@ -621,7 +624,8 @@ def test_meds_window_storage():
             for want_fp, want_df in want_window_outputs.items():
                 out_shard = want_fp.relative_to(window_dir)
                 assert want_fp.is_file(), f"Expected {out_shard} to exist."
-                got_df = pl.read_parquet(want_fp)
+                # The window stats carry the label timing columns too; test_label_timing.py checks them.
+                got_df = pl.read_parquet(want_fp).drop(LABEL_TIMING_COLUMNS, strict=False)
                 assert_df_equal(
                     want_df, got_df, f"Data mismatch for window shard '{out_shard}':\n{want_df}\n{got_df}"
                 )
