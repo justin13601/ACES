@@ -166,7 +166,8 @@ def main(cfg: DictConfig) -> None:  # pragma: no cover
 
     if cfg.data.standard.lower() == "meds":
         # Only when the timing can be kept: in the label file (a meds with the columns) or the window stats.
-        if not result_is_empty and (LABEL_TIMING_SUPPORTED or cfg.window_stats_dir):
+        # Empty results get the (null) columns too, so every shard of a cohort has the same schema.
+        if LABEL_TIMING_SUPPORTED or cfg.window_stats_dir:
             result = add_label_timing(result, predicates_df, task_cfg)
         for in_col, out_col in [
             ("subject_id", LabelSchema.subject_id_name),
