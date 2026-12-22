@@ -117,6 +117,46 @@ def test_cli_writes_label_timing():
     assert out["time_to_label_window_end"].to_list() == [timedelta(days=3), timedelta(days=5)]
 
 
+@needs_working_cli
+def test_cli_empty_result_has_the_same_columns():
+    """A shard without any sample gets the timing columns too, so all shards of a cohort share one schema."""
+    data = pl.DataFrame(
+        {
+            "subject_id": [1],
+            "time": [ADMITTED],
+            "code": ["DISCHARGE"],  # no admission, so no trigger and no sample
+            "numeric_value": pl.Series([None], dtype=pl.Float32),
+        },
+        schema_overrides={"time": pl.Datetime("us")},
+    )
+    with tempfile.TemporaryDirectory() as root:
+        root = Path(root)
+        data.write_parquet(root / "data.parquet")
+        (root / "task.yaml").write_text(TASK)
+        run_command(
+            "aces-cli",
+            {
+                "cohort_dir": str(root),
+                "cohort_name": "task",
+                "data.standard": "meds",
+                "data.path": str(root / "data.parquet"),
+                "window_stats_dir": str(root / "stats"),
+            },
+            "CLI should run on data without any sample",
+        )
+        labels = pl.read_parquet(root / "task.parquet")
+        stats = pl.read_parquet(next((root / "stats").glob("*.parquet")))
+
+    assert labels.height == 0 and stats.height == 0
+    # The window stats keep the timing with any meds; the label file only with a meds that has the columns.
+    want = {c: pl.Duration("us") for c in LABEL_TIMING_COLUMNS}
+    assert {c: stats.schema[c] for c in LABEL_TIMING_COLUMNS} == want
+    if LABEL_TIMING_SUPPORTED:
+        assert {c: labels.schema[c] for c in LABEL_TIMING_COLUMNS} == want
+    else:
+        assert not set(LABEL_TIMING_COLUMNS) & set(labels.columns)
+
+
 @settings(max_examples=60, deadline=None)
 @given(
     data=st.data(),
