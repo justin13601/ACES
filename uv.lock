@@ -186,6 +186,7 @@ dependencies = [
     { name = "networkx", version = "3.6.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "numpy", version = "2.4.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+    { name = "packaging" },
     { name = "polars" },
     { name = "pyarrow" },
     { name = "pytimeparse" },
@@ -214,6 +215,7 @@ requires-dist = [
     { name = "meds", specifier = ">=0.4,<0.6" },
     { name = "networkx", specifier = ">=3.1,<4" },
     { name = "numpy", specifier = ">=1.26" },
+    { name = "packaging", specifier = ">=20" },
     { name = "polars", specifier = ">=1.30,<2" },
     { name = "psutil", marker = "extra == 'profiling'", specifier = ">=5.9" },
     { name = "pyarrow", specifier = ">=15" },
@@ -341,7 +343,7 @@ wheels = [
 
 [[package]]
 name = "meds"
-version = "0.4.1"
+version = "0.4.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "flexible-schema" },
@@ -349,9 +351,9 @@ dependencies = [
     { name = "pyarrow" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/5b/2a/6949d9da216fcc9df2f44dd3d3c10b8dbc6b41c069ec129ca23184cd76fd/meds-0.4.1.tar.gz", hash = "sha256:b6c77f84e32ad49e6065140992396064a8a7bbb1e68440448e53c7e66f3f8f2c", size = 386332, upload-time = "2025-11-05T17:15:04.8Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/2f/55/9da9c6f3e29c44cd914dbaea9f9297f3fcbe71d0a53cb2edb4592865fb08/meds-0.4.2.tar.gz", hash = "sha256:ddf05bc27fe349a740586b4ace24666de6cc388c1b22214222bfce2101b3b8ef", size = 475635, upload-time = "2026-12-22T16:32:28.057Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a0/4c/2c40e3ba53504728d6895bba26d69c165757424cfa79ce2bc20679cbb0b0/meds-0.4.1-py3-none-any.whl", hash = "sha256:3a83e2410d720da10d133fd6920180a249e063565edbe41f78ac1c5e75c42b6b", size = 20695, upload-time = "2025-11-05T17:15:03.105Z" },
+    { url = "https://files.pythonhosted.org/packages/4a/71/9ab5871eac9904f02e0a0e305a3284a5789836d8136ad4555c55fd63c9f3/meds-0.4.2-py3-none-any.whl", hash = "sha256:54d9e9b7350522a9caa9960014bb2ac083e0a1b2474dd3c789615199566ed374", size = 22752, upload-time = "2026-12-22T16:32:26.497Z" },
 ]
 
 [[package]]

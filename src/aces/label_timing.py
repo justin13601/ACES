@@ -130,8 +130,9 @@ def add_label_timing(
         ... )
         >>> add_label_timing(result.drop("label"), predicates_df, no_label)[TIME_TO_LABEL_EVENT].null_count()
         3
-        >>> add_label_timing(pl.DataFrame(), predicates_df, cfg).columns
-        ['time_to_label_event', 'time_to_label_window_start', 'time_to_label_window_end']
+        >>> empty = add_label_timing(pl.DataFrame(), predicates_df, cfg)
+        >>> empty.columns, empty.height
+        (['time_to_label_event', 'time_to_label_window_start', 'time_to_label_window_end'], 0)
     """
     nulls = [pl.lit(None, dtype=pl.Duration("us")).alias(c) for c in LABEL_TIMING_COLUMNS]
     summary_column = label_window_summary_column(cfg)
@@ -141,7 +142,8 @@ def add_label_timing(
         or "index_timestamp" not in result.columns
         or result.is_empty()
     ):
-        return result.with_columns(nulls)
+        # head() keeps a result without columns at 0 rows: a literal alone would make it one null row.
+        return result.with_columns(nulls).head(result.height)
 
     window = cfg.windows[cfg.label_window]
     summary = pl.col(summary_column).struct

@@ -15,8 +15,11 @@ import networkx as nx
 import polars as pl
 import ruamel.yaml
 from bigtree import Node
+from packaging.specifiers import InvalidSpecifier, SpecifierSet
+from packaging.version import InvalidVersion, Version
 from pytimeparse import parse
 
+from . import __version__
 from .types import (
     ANY_EVENT_COLUMN,
     END_OF_RECORD_KEY,
@@ -116,6 +119,52 @@ def _is_spec_key(definition: dict[str, Any], key: str) -> bool:
 
 
 logger = logging.getLogger(__name__)
+
+
+def check_aces_version(required: str, installed: str | None = None) -> None:
+    """Checks that the installed ACES version is in the range a config declares with ``aces_version``.
+
+    Args:
+        required: A PEP 440 version range, e.g. ``">=0.8.2"`` or ``">=0.8.2, <0.9"``.
+        installed: The installed ACES version (by default, ``aces.__version__``). Pre-release and development
+            versions are allowed, so ``0.8.3.dev1`` satisfies ``>=0.8.2``. If it cannot be parsed (e.g.
+            ``"unknown"`` when ACES is not installed as a package), the check is skipped with a warning.
+
+    Raises:
+        ValueError: If ``required`` is not a valid version range, or ``installed`` is not in it.
+
+    Examples:
+        >>> check_aces_version(">=0.8.2", "0.8.2")
+        >>> check_aces_version(">=0.8.2, <0.9", "0.8.3.dev1+g0489867")
+        >>> check_aces_version(">=0.8.2", "unknown")
+        >>> check_aces_version(">=0.8.2", "0.8.1")
+        Traceback (most recent call last):
+            ...
+        ValueError: This config requires ACES >=0.8.2, but 0.8.1 is installed.
+        >>> check_aces_version("0.8.2", "0.8.2")
+        Traceback (most recent call last):
+            ...
+        ValueError: Invalid 'aces_version': '0.8.2'. Expected a version range such as '>=0.8.2'.
+    """
+    try:
+        spec = SpecifierSet(str(required))
+    except InvalidSpecifier as e:
+        raise ValueError(
+            f"Invalid 'aces_version': '{required}'. Expected a version range such as '>=0.8.2'."
+        ) from e
+
+    if installed is None:
+        installed = __version__
+    try:
+        version = Version(installed)
+    except InvalidVersion:
+        logger.warning(
+            f"Could not determine the installed ACES version; not checking 'aces_version: {spec}'."
+        )
+        return
+
+    if not spec.contains(version, prereleases=True):
+        raise ValueError(f"This config requires ACES {required}, but {installed} is installed.")
 
 
 @dataclasses.dataclass
@@ -1292,6 +1341,179 @@ class EventConfig:
             raise ValueError(f"The trigger's 'every' must be a positive duration. Got: '{self.every}'")
 
 
+INCLUDES_KEY = "includes"
+
+
+def merge_config_dicts(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """Merges ``override`` into ``base`` and returns the result, leaving both arguments unchanged.
+
+    Mappings are merged key by key, recursively. Any other value in ``override`` (a string, number, list
+    or ``None``) replaces the value in ``base``, so a list such as ``supported_datasets`` is replaced, not
+    extended. Keys cannot be removed.
+
+    Examples:
+        >>> base = {
+        ...     "trigger": "admission",
+        ...     "windows": {"target": {"start": "input.end", "end": "start + 1d", "has": {"A": "(1, None)"}}},
+        ...     "metadata": {"supported_datasets": ["X", "Y"]},
+        ... }
+        >>> override = {
+        ...     "windows": {"target": {"has": {"death": "(None, 0)"}}, "followed": {"start": "target.end"}},
+        ...     "metadata": {"supported_datasets": ["X"]},
+        ... }
+        >>> merge_config_dicts(base, override)
+        {'trigger': 'admission',
+         'windows': {'target': {'start': 'input.end', 'end': 'start + 1d', 'has': {'A': '(1, None)',
+                                                                                   'death': '(None, 0)'}},
+                     'followed': {'start': 'target.end'}},
+         'metadata': {'supported_datasets': ['X']}}
+        >>> merge_config_dicts(
+        ...     {"windows": {"target": {"start": "trigger"}}}, {"windows": {"target": {"start": None}}}
+        ... )
+        {'windows': {'target': {'start': None}}}
+        >>> base["windows"]["target"]["has"]
+        {'A': '(1, None)'}
+    """
+    merged = dict(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = merge_config_dicts(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def load_config_dict(config_path: str | Path, _included_from: tuple[Path, ...] = ()) -> dict[str, Any]:
+    """Reads a configuration YAML file into a dictionary, resolving the files it lists under ``includes``.
+
+    ``includes`` takes one path or a list of paths to other YAML files, relative to the file that lists
+    them. They are merged in order with {py:func}`merge_config_dicts`, then the file's own keys are merged on
+    top, so the file overrides what it includes and a later include overrides an earlier one. Included files
+    may list includes of their own. Nothing else is interpreted here, so an included file need not be a
+    complete task.
+
+    Args:
+        config_path: The path to the YAML file.
+
+    Returns:
+        The merged configuration, without the ``includes`` key. An empty file gives an empty dictionary.
+
+    Raises:
+        FileNotFoundError: If the file, or a file it includes, does not exist.
+        ValueError: If a file is not a ``.yaml`` file or does not hold a mapping, if ``includes`` is not a
+            path or a list of paths, or if the includes form a cycle.
+
+    Examples:
+        >>> import tempfile
+        >>> with tempfile.TemporaryDirectory() as d:
+        ...     d = Path(d)
+        ...     (d / "partials").mkdir()
+        ...     _ = (d / "base.yaml").write_text(
+        ...         "metadata:\\n  description: base\\n"
+        ...         "predicates:\\n  death:\\n    code: OLD_DEATH\\n"
+        ...         "trigger: admission\\n"
+        ...         "windows:\\n  target:\\n    start: trigger\\n    end: start + 1d\\n    label: death\\n"
+        ...     )
+        ...     _ = (d / "partials" / "censored.yaml").write_text(
+        ...         "predicates:\\n  death:\\n    code: MEDS_DEATH\\n"
+        ...         "windows:\\n  target:\\n    has:\\n      death: (None, 0)\\n"
+        ...     )
+        ...     _ = (d / "variant.yaml").write_text(
+        ...         "includes:\\n  - base.yaml\\n  - partials/censored.yaml\\n"
+        ...         "metadata:\\n  description: variant\\n"
+        ...     )
+        ...     load_config_dict(d / "variant.yaml")
+        {'metadata': {'description': 'variant'},
+         'predicates': {'death': {'code': 'MEDS_DEATH'}},
+         'trigger': 'admission',
+         'windows': {'target': {'start': 'trigger', 'end': 'start + 1d', 'label': 'death',
+                                'has': {'death': '(None, 0)'}}}}
+
+        A single path works too, and an empty file reads as an empty dictionary:
+
+        >>> with tempfile.TemporaryDirectory() as d:
+        ...     d = Path(d)
+        ...     _ = (d / "empty.yaml").write_text("")
+        ...     _ = (d / "task.yaml").write_text("includes: empty.yaml\\ntrigger: admission\\n")
+        ...     load_config_dict(d / "empty.yaml"), load_config_dict(d / "task.yaml")
+        ({}, {'trigger': 'admission'})
+
+        Errors name the file that lists the bad include:
+
+        >>> with tempfile.TemporaryDirectory() as d:
+        ...     d = Path(d)
+        ...     _ = (d / "task.yaml").write_text("includes: missing.yaml\\n")
+        ...     load_config_dict(d / "task.yaml")
+        Traceback (most recent call last):
+            ...
+        FileNotFoundError: Cannot load missing configuration file .../missing.yaml
+            (included from .../task.yaml)!
+        >>> with tempfile.TemporaryDirectory() as d:
+        ...     d = Path(d)
+        ...     _ = (d / "a.yaml").write_text("includes: b.yaml\\n")
+        ...     _ = (d / "b.yaml").write_text("includes: [a.yaml]\\n")
+        ...     load_config_dict(d / "a.yaml")
+        Traceback (most recent call last):
+            ...
+        ValueError: Configuration includes form a cycle: .../a.yaml -> .../b.yaml -> .../a.yaml
+        >>> with tempfile.TemporaryDirectory() as d:
+        ...     d = Path(d)
+        ...     _ = (d / "task.yaml").write_text("includes:\\n  file: base.yaml\\n")
+        ...     load_config_dict(d / "task.yaml")
+        Traceback (most recent call last):
+            ...
+        ValueError: 'includes' in .../task.yaml must be a path or a list of paths. Got: {'file': 'base.yaml'}
+        >>> with tempfile.TemporaryDirectory() as d:
+        ...     d = Path(d)
+        ...     _ = (d / "task.yaml").write_text("- a\\n- b\\n")
+        ...     load_config_dict(d / "task.yaml")
+        Traceback (most recent call last):
+            ...
+        ValueError: Configuration file .../task.yaml must hold a mapping. Got: list
+    """
+    if isinstance(config_path, str):
+        config_path = Path(config_path)
+
+    source = f" (included from {_included_from[-1]!s})" if _included_from else ""
+    if not config_path.is_file():
+        raise FileNotFoundError(f"Cannot load missing configuration file {config_path.resolve()!s}{source}!")
+    if config_path.suffix != ".yaml":
+        raise ValueError(
+            f"Only supports reading from '.yaml'. Got: '{config_path.suffix}' in "
+            f"'{config_path.name}'{source}."
+        )
+
+    resolved_path = config_path.resolve()
+    if resolved_path in _included_from:
+        chain = " -> ".join(str(p) for p in (*_included_from, resolved_path))
+        raise ValueError(f"Configuration includes form a cycle: {chain}")
+
+    yaml = ruamel.yaml.YAML(typ="safe", pure=True)
+    loaded = yaml.load(config_path.read_text())
+    if loaded is None:
+        loaded = {}
+    if not isinstance(loaded, dict):
+        raise ValueError(
+            f"Configuration file {resolved_path!s} must hold a mapping. Got: {type(loaded).__name__}"
+        )
+
+    includes = loaded.pop(INCLUDES_KEY, None)
+    if includes is None:
+        return loaded
+    if isinstance(includes, str):
+        includes = [includes]
+    if not isinstance(includes, list) or not all(isinstance(p, str) for p in includes):
+        raise ValueError(
+            f"'{INCLUDES_KEY}' in {resolved_path!s} must be a path or a list of paths. Got: {includes!r}"
+        )
+
+    merged = {}
+    for include in includes:
+        include_path = resolved_path.parent / include
+        merged = merge_config_dicts(merged, load_config_dict(include_path, (*_included_from, resolved_path)))
+    return merge_config_dicts(merged, loaded)
+
+
 @dataclasses.dataclass
 class TaskExtractorConfig:
     """A configuration object for parsing the plain-data stored in a task extractor config.
@@ -1721,16 +1943,7 @@ class TaskExtractorConfig:
         if isinstance(config_path, str):
             config_path = Path(config_path)
 
-        if not config_path.is_file():
-            raise FileNotFoundError(f"Cannot load missing configuration file {config_path.resolve()!s}!")
-
-        if config_path.suffix == ".yaml":
-            yaml = ruamel.yaml.YAML(typ="safe", pure=True)
-            loaded_dict = yaml.load(config_path.read_text())
-        else:
-            raise ValueError(
-                f"Only supports reading from '.yaml'. Got: '{config_path.suffix}' in '{config_path.name}'."
-            )
+        loaded_dict = load_config_dict(config_path)
 
         overriding_predicates = {}
         overriding_demographics = {}
@@ -1766,6 +1979,12 @@ class TaskExtractorConfig:
         # in the YAML
         _ = loaded_dict.pop("description", None)
         _ = loaded_dict.pop("metadata", None)
+
+        # Checked first, so a config written for another ACES version fails with this error rather than an
+        # unrelated one from syntax this version does not support.
+        aces_version = loaded_dict.pop("aces_version", None)
+        if aces_version is not None:
+            check_aces_version(aces_version)
 
         trigger = loaded_dict.pop("trigger")
         windows = loaded_dict.pop("windows", None)
