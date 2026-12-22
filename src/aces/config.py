@@ -40,6 +40,49 @@ class PlainPredicateConfig:
     value_max_inclusive: bool | None = None
     static: bool = False
     other_cols: dict[str, str] = field(default_factory=dict)
+    where: str | None = field(default=None, repr=False)
+
+    def where_expr(self) -> pl.Expr | None:
+        """The ``where`` row filter as a polars expression, or ``None``.
+
+        ``where`` is a [dftly](https://github.com/mmcdermott/dftly) boolean expression over the MEDS row's
+        columns (``$numeric_value``, ``$unit``, ``$text_value``, ...). It is ANDed with the code match and the
+        other criteria of the predicate, row by row, before rows are summed per ``(subject_id, timestamp)``.
+        dftly is an optional dependency (``pip install es-aces[dftly]``), imported only here.
+
+        Examples:
+            >>> PlainPredicateConfig("LAB//HB").where_expr() is None
+            True
+
+        With dftly installed (Python 3.11+), ``PlainPredicateConfig("LAB//HB", where='$numeric_value >= 11
+        and $unit == "g/dL"')`` matches only ``LAB//HB`` rows with a value of at least 11 g/dL; see
+        ``tests/test_where_filter.py``.
+        """
+        node = self._where_node()
+        return None if node is None else node.polars_expr
+
+    @property
+    def where_columns(self) -> set[str]:
+        """The MEDS columns the ``where`` filter reads."""
+        node = self._where_node()
+        return set() if node is None else set(node.referenced_columns)
+
+    def _where_node(self):
+        if self.where is None:
+            return None
+        if not isinstance(self.where, str) or not self.where.strip():
+            raise ValueError(f"'where' must be a non-empty dftly expression string; got {self.where!r}.")
+        try:
+            from dftly import Parser
+        except ImportError as e:  # pragma: no cover
+            raise ImportError(
+                "A predicate uses 'where', which needs the optional dependency dftly: "
+                "pip install 'es-aces[dftly]'."
+            ) from e
+        try:
+            return Parser()(self.where)
+        except Exception as e:
+            raise ValueError(f"Invalid 'where' expression '{self.where}' for code {self.code}: {e}") from e
 
     def MEDS_eval_expr(self) -> pl.Expr:
         """Returns a Polars expression that evaluates this predicate for a MEDS formatted dataset.
@@ -130,6 +173,9 @@ class PlainPredicateConfig:
         if self.other_cols:
             criteria.extend([self._match_expr(col, value) for col, value in self.other_cols.items()])
 
+        if self.where is not None:
+            criteria.append(self.where_expr())
+
         if len(criteria) == 1:
             return criteria[0]
         else:
@@ -211,6 +257,8 @@ class PlainPredicateConfig:
                 ...
             ValueError: Must specify a values column for ESGPT predicates with a value_max = 140
         """
+        if self.where is not None:
+            raise ValueError("'where' row filters are only supported for MEDS data.")
         code_is_in_parts = "//" in self.code
 
         if code_is_in_parts:

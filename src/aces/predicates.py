@@ -419,6 +419,7 @@ def generate_plain_predicates_from_meds(
         if plain_predicate.value_min is not None or plain_predicate.value_max is not None:
             needed.add("numeric_value")
         needed.update(plain_predicate.other_cols)
+        needed.update(plain_predicate.where_columns)
     # Columns a predicate names but the data lacks are left out so evaluating it raises the usual error.
     data = data.select(sorted(needed & available)).rename({"time": "timestamp"})
 
@@ -953,6 +954,8 @@ def get_predicates_df(cfg: TaskExtractorConfig, data_config: DictConfig) -> pl.D
 
     # plain predicates
     plain_predicates = cfg.plain_predicates
+    if standard.lower() != "meds" and any(p.where is not None for p in plain_predicates.values()):
+        raise ValueError("'where' row filters on plain predicates are only supported for MEDS data.")
     match standard.lower():
         case "direct":
             ts_format = data_config.ts_format
