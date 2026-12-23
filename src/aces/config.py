@@ -17,6 +17,7 @@ import ruamel.yaml
 from bigtree import Node
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import InvalidVersion, Version
+from pytimeparse import parse
 
 from . import __version__
 from .types import (
@@ -30,6 +31,92 @@ from .utils import parse_timedelta
 
 if TYPE_CHECKING:
     from collections import OrderedDict
+
+# A polars duration string such as "1d", "12h" or "1mo2w", parsed here and never handed to polars unchecked:
+# polars 1.30 panics (pyo3 PanicException, not an Exception) on a malformed, zero or overflowing duration, and
+# newer versions take a zero duration as no truncation and an overflowing one with wrong results.
+_DURATION_PART = r"([0-9]+)(ns|us|ms|mo|s|m|h|d|w|q|y)"
+_POLARS_DURATION = re.compile(f"(?:{_DURATION_PART})+")
+# The longest each unit can be, in nanoseconds; polars keeps a duration in 64-bit nanoseconds.
+_DURATION_UNIT_NS = {
+    "ns": 1,
+    "us": 10**3,
+    "ms": 10**6,
+    "s": 10**9,
+    "m": 60 * 10**9,
+    "h": 3600 * 10**9,
+    "d": 86400 * 10**9,
+    "w": 7 * 86400 * 10**9,
+    "mo": 31 * 86400 * 10**9,
+    "q": 92 * 86400 * 10**9,
+    "y": 366 * 86400 * 10**9,
+}
+
+
+def polars_duration_error(value: Any) -> str | None:
+    """Why ``value`` is not a usable polars truncation duration, or ``None`` if it is.
+
+    It must be a string of ASCII-digit counts and polars units (``ns``, ``us``, ``ms``, ``s``, ``m``, ``h``,
+    ``d``, ``w``, ``mo``, ``q``, ``y``), not zero, and at most about 292 years, which is what fits in polars'
+    64-bit nanoseconds.
+
+    Examples:
+        >>> [polars_duration_error(v) for v in ["1d", "12h", "1mo2w", "0d1h", "290y"]]
+        [None, None, None, None, None]
+        >>> polars_duration_error("daily")
+        'not a polars duration string'
+        >>> polars_duration_error("1d\\n"), polars_duration_error("\\uff11d"), polars_duration_error(1)
+        ('not a polars duration string', 'not a polars duration string', 'not a polars duration string')
+        >>> polars_duration_error("0d"), polars_duration_error("00h0m")
+        ('a zero duration', 'a zero duration')
+        >>> polars_duration_error("99999999999999999999d")
+        'longer than polars can represent (about 292 years)'
+    """
+    if not isinstance(value, str) or _POLARS_DURATION.fullmatch(value) is None:
+        return "not a polars duration string"
+    total_ns = sum(int(n) * _DURATION_UNIT_NS[unit] for n, unit in re.findall(_DURATION_PART, value))
+    if total_ns == 0:
+        return "a zero duration"
+    if total_ns >= 2**63:
+        return "longer than polars can represent (about 292 years)"
+    return None
+
+
+def _is_spec_key(definition: dict[str, Any], key: str) -> bool:
+    """Whether ``key`` (``within``, ``during``) of a raw predicate definition is a predicate or a filter.
+
+    A plain predicate's keys other than its fields filter MEDS columns of that name, so with ``code`` present
+    the key is a column filter unless its value is a mapping no filter can be (filters are values,
+    ``{regex: ...}`` or ``{any: [...]}``). Every definition that was a plain predicate before the key existed
+    stays one.
+
+    Examples:
+        >>> _is_spec_key({"during": {"opens": "a", "closes": "b"}}, "during")
+        True
+        >>> _is_spec_key({"code": "X", "during": "night"}, "during")
+        False
+        >>> _is_spec_key({"code": "X", "during": {"regex": "^ni"}}, "during")
+        False
+        >>> _is_spec_key({"code": "X", "during": {"opens": "a", "closes": "b"}}, "during")
+        True
+        >>> _is_spec_key({"within": {"of": "a"}}, "within")
+        True
+        >>> _is_spec_key({"code": "X", "within": "night"}, "within")
+        False
+        >>> _is_spec_key({"code": "X", "within": {"regex": "^ni"}}, "within")
+        False
+        >>> _is_spec_key({"code": "X", "within": {"of": "a"}}, "within")
+        True
+        >>> _is_spec_key({"code": "X"}, "within")
+        False
+    """
+    if key not in definition:
+        return False
+    if "code" not in definition:
+        return True
+    value = definition[key]
+    return isinstance(value, dict) and not set(value) <= {"regex", "any"}
+
 
 logger = logging.getLogger(__name__)
 
@@ -383,6 +470,317 @@ class DerivedPredicateConfig:
     @property
     def is_plain(self) -> bool:
         return False
+
+
+SPECIAL_PREDICATES = (ANY_EVENT_COLUMN, START_OF_RECORD_KEY, END_OF_RECORD_KEY)
+
+
+def _signed_timedelta(value: str | None, field_name: str) -> timedelta | None:
+    """Parses an optionally negative duration string (``"-30d"``, ``"1d 12h"``, ``"0d"``); ``None`` stays
+    ``None``.
+
+    Examples:
+        >>> _signed_timedelta("-30d", "start")
+        datetime.timedelta(days=-30)
+        >>> _signed_timedelta("1 day 12 hours", "end")
+        datetime.timedelta(days=1, seconds=43200)
+        >>> _signed_timedelta("0d", "end")
+        datetime.timedelta(0)
+        >>> _signed_timedelta(None, "start") is None
+        True
+        >>> _signed_timedelta("soon", "start")
+        Traceback (most recent call last):
+            ...
+        ValueError: Could not parse within 'start' duration 'soon' (e.g. '-30d', '1d 12h', '0d').
+        >>> _signed_timedelta(3, "start")
+        Traceback (most recent call last):
+            ...
+        ValueError: Within 'start' must be a duration string or null (e.g. '-30d'); got 3.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(
+            f"Within '{field_name}' must be a duration string or null (e.g. '-30d'); got {value!r}."
+        )
+    text = value.strip()
+    sign = -1 if text.startswith("-") else 1
+    text = text.lstrip("+-").strip()
+    seconds = parse(text) if text else None
+    if seconds is None:
+        raise ValueError(
+            f"Could not parse within '{field_name}' duration '{value}' (e.g. '-30d', '1d 12h', '0d')."
+        )
+    return sign * timedelta(seconds=seconds)
+
+
+@dataclasses.dataclass
+class WithinPredicateConfig:
+    """A predicate that is true at an event when another predicate occurs a given number of times in a window
+    relative to that event's timestamp.
+
+    At each ``(subject_id, timestamp)`` row ``t`` of the predicates dataframe, it counts the predicate ``of``
+    over the subject's rows whose timestamp lies in ``[t + start, t + end]`` (each bound inclusive or not; a
+    ``None`` bound is unbounded) and is ``1`` if that count is in ``[min, max]`` (``max=None``: no upper
+    bound), else ``0``. With ``truncate`` (a polars duration such as ``"1d"`` or ``"1y"``), every timestamp,
+    the row's and the counted events', is first floored to that unit, giving date (OMOP-style) or
+    calendar-year windows.
+
+    It is a derived predicate: it is evaluated after the plain predicates, in the topological order of the
+    predicate graph, only at rows that already exist, and is ``0`` on null-time (static) rows. ``of`` may be
+    a plain or derived predicate, another ``within`` predicate, or one of ``_ANY_EVENT``, ``_RECORD_START``,
+    ``_RECORD_END``; not a static predicate. Combine it with an event in ``and(...)`` to qualify that event,
+    e.g. ``and(heart_failure, heart_failure_again_within_1y)``.
+
+    Args:
+        of: The predicate counted in the window.
+        start: The window start relative to the row's timestamp, as a duration string with an optional leading
+            ``-`` (``"-30d"``), or ``None`` for no lower bound.
+        end: The window end relative to the row's timestamp, or ``None`` for no upper bound.
+        start_inclusive: Whether an ``of`` event exactly at ``t + start`` is counted.
+        end_inclusive: Whether an ``of`` event exactly at ``t + end`` is counted.
+        min: The smallest count for which the predicate is true. Defaults to 1, or to 0 when ``max`` is set
+            (so ``max=0`` alone means "absent").
+        max: The largest count for which the predicate is true, or ``None``.
+        truncate: An optional polars duration string to floor every timestamp to before comparing.
+
+    Raises:
+        ValueError: If a field is invalid, the window is empty, or the count range is always true.
+
+    Examples:
+        >>> cfg = WithinPredicateConfig(of="hf", start="1d", end="365d")
+        >>> cfg.start_offset, cfg.end_offset
+        (datetime.timedelta(days=1), datetime.timedelta(days=365))
+        >>> cfg.input_predicates
+        ['hf']
+        >>> cfg.static, cfg.is_plain
+        (False, False)
+        >>> absent = WithinPredicateConfig(of="t1dm", end="0d", max=0)
+        >>> absent.start_offset is None, absent.min, absent.max
+        (True, 0, 0)
+        >>> WithinPredicateConfig(of="hf", start="1d", end="-1d")
+        Traceback (most recent call last):
+            ...
+        ValueError: Within predicate window start (1 day, 0:00:00) is after its end (-1 day, 0:00:00).
+        >>> WithinPredicateConfig(of="hf", start="0d", end="0d", end_inclusive=False)
+        Traceback (most recent call last):
+            ...
+        ValueError: Within predicate window [0:00:00, 0:00:00] is empty unless both bounds are inclusive.
+        >>> WithinPredicateConfig(of="hf", min=0)
+        Traceback (most recent call last):
+            ...
+        ValueError: Within predicate with min=0 and no max is always true.
+        >>> WithinPredicateConfig(of="hf", min=2, max=1)
+        Traceback (most recent call last):
+            ...
+        ValueError: Within predicate max (1) must be >= min (2).
+        >>> WithinPredicateConfig(of="hf", min=-1)
+        Traceback (most recent call last):
+            ...
+        ValueError: Within predicate min must be a non-negative integer; got -1.
+        >>> WithinPredicateConfig(of="hf", truncate="fortnight")
+        Traceback (most recent call last):
+            ...
+        ValueError: Within predicate truncate must be a polars duration string such as '1d' or '1y'; got
+        'fortnight', not a polars duration string.
+        >>> WithinPredicateConfig(of="")
+        Traceback (most recent call last):
+            ...
+        ValueError: Within predicate 'of' must name a predicate; got ''.
+    """
+
+    of: str
+    start: str | None = None
+    end: str | None = None
+    start_inclusive: bool = True
+    end_inclusive: bool = True
+    min: int | None = None
+    max: int | None = None
+    truncate: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.of, str) or not self.of:
+            raise ValueError(f"Within predicate 'of' must name a predicate; got {self.of!r}.")
+        if self.min is None:
+            self.min = 1 if self.max is None else 0
+        self.start_offset = _signed_timedelta(self.start, "start")
+        self.end_offset = _signed_timedelta(self.end, "end")
+        if self.start_offset is not None and self.end_offset is not None:
+            if self.start_offset > self.end_offset:
+                raise ValueError(
+                    f"Within predicate window start ({self.start_offset}) is after its end "
+                    f"({self.end_offset})."
+                )
+            if self.start_offset == self.end_offset and not (self.start_inclusive and self.end_inclusive):
+                raise ValueError(
+                    f"Within predicate window [{self.start_offset}, {self.end_offset}] is empty unless both "
+                    "bounds are inclusive."
+                )
+        for bound in ("min", "max"):
+            value = getattr(self, bound)
+            if bound == "max" and value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"Within predicate {bound} must be a non-negative integer; got {value!r}.")
+        if self.max is None and self.min == 0:
+            raise ValueError("Within predicate with min=0 and no max is always true.")
+        if self.max is not None and self.max < self.min:
+            raise ValueError(f"Within predicate max ({self.max}) must be >= min ({self.min}).")
+        if self.truncate is not None and (error := polars_duration_error(self.truncate)) is not None:
+            raise ValueError(
+                "Within predicate truncate must be a polars duration string such as '1d' or '1y'; got "
+                f"{self.truncate!r}, {error}."
+            )
+
+    @property
+    def input_predicates(self) -> list[str]:
+        return [self.of]
+
+    @property
+    def static(self) -> bool:
+        return False
+
+    @property
+    def is_plain(self) -> bool:
+        return False
+
+
+def _derived_inputs(name: str, definition: Any) -> list[str] | None:
+    """The predicates a raw (YAML) predicate definition reads, or ``None`` for a plain predicate.
+
+    Examples:
+        >>> _derived_inputs("a_or_b", {"expr": "or(a, b)"})
+        ['a', 'b']
+        >>> _derived_inputs("hf_again", {"within": {"of": "hf", "start": "1d", "end": "365d"}})
+        ['hf']
+        >>> _derived_inputs("in_stay", {"during": {"opens": "admission", "closes": "discharge"}})
+        ['admission', 'discharge']
+        >>> _derived_inputs("hf", {"code": "HF"}) is None
+        True
+        >>> _derived_inputs("bad", {"within": {"of": "hf"}, "code": "HF"})
+        Traceback (most recent call last):
+            ...
+        ValueError: Predicate 'bad' defines 'within' together with other keys: code
+        >>> _derived_inputs("bad", {"during": {"opens": "a", "closes": "b"}, "code": "HF"})
+        Traceback (most recent call last):
+            ...
+        ValueError: Predicate 'bad' defines 'during' together with other keys: code
+    """
+    if not isinstance(definition, dict):
+        return None
+    if "expr" in definition:
+        return DerivedPredicateConfig(**definition).input_predicates
+    if _is_spec_key(definition, "within"):
+        return _parse_within(name, definition).input_predicates
+    if _is_spec_key(definition, "during"):
+        return _parse_during(name, definition).input_predicates
+    return None
+
+
+def _parse_within(name: str, definition: dict[str, Any]) -> WithinPredicateConfig:
+    extra = sorted(set(definition) - {"within"})
+    if extra:
+        raise ValueError(f"Predicate '{name}' defines 'within' together with other keys: {', '.join(extra)}")
+    spec = definition["within"]
+    if not isinstance(spec, dict):
+        raise ValueError(f"Predicate '{name}': 'within' must be a mapping (of, start, end, min, max, ...).")
+    return WithinPredicateConfig(**spec)
+
+
+@dataclasses.dataclass
+class DuringPredicateConfig:
+    """A predicate that is true at an event that lies inside an interval opened by one predicate and closed by
+    another, e.g. a diagnosis recorded during a hospital stay.
+
+    The state is a forward scan over each subject's timestamps (floored to ``truncate`` first, if set, as with
+    OMOP's visit dates). With ``a`` and ``b`` the numbers of ``opens`` and ``closes`` events at a timestamp
+    (the sums of their columns), the interval is open after it if ``a > b``, closed if ``a < b``, and as it
+    was before if ``a == b``. Without ties this is the last event: an ``opens`` opens the interval (a second
+    one keeps it open) and a ``closes`` closes it. At a tie the closes first end the interval open before,
+    each further close ends a zero-length interval with one of the opens, and an open left over starts an
+    interval that stays open: a stay that closes on the day the next one opens leaves the interval open, a
+    one-day stay leaves it closed.
+
+    A row at ``t`` is ``1`` if the interval was open before ``t`` and nothing closes at ``t``, or it was open
+    and something closes at ``t`` with ``end_inclusive``, or something opens at ``t`` with ``start_inclusive``
+    and the interval is open after ``t`` (or with ``end_inclusive`` too, something also closes at ``t``: a
+    zero-length interval); else ``0``. So a row at the opening timestamp is inside (``start_inclusive``) and a
+    row at the closing timestamp is inside (``end_inclusive``); setting either to ``False`` excludes it.
+
+    It is a derived predicate: it is evaluated after the plain predicates, in the topological order of the
+    predicate graph, only at rows that already exist, and is ``0`` on null-time (static) rows. Combine it with
+    an event in ``and(...)`` to qualify that event, e.g. ``and(diabetic_ketoacidosis, in_hospital)``.
+
+    Args:
+        opens: The predicate whose events open the interval.
+        closes: The predicate whose events close the interval.
+        start_inclusive: Whether a row at the opening timestamp is inside.
+        end_inclusive: Whether a row at the closing timestamp is inside.
+        truncate: An optional polars duration string to floor every timestamp to before comparing.
+
+    Examples:
+        >>> cfg = DuringPredicateConfig(opens="admission", closes="discharge")
+        >>> cfg.input_predicates
+        ['admission', 'discharge']
+        >>> cfg.static, cfg.is_plain
+        (False, False)
+        >>> DuringPredicateConfig(opens="admission", closes="admission")
+        Traceback (most recent call last):
+            ...
+        ValueError: During predicate 'opens' and 'closes' must differ; got 'admission' for both.
+        >>> DuringPredicateConfig(opens="admission", closes="")
+        Traceback (most recent call last):
+            ...
+        ValueError: During predicate 'closes' must name a predicate; got ''.
+        >>> DuringPredicateConfig(opens="admission", closes="discharge", truncate="daily")
+        Traceback (most recent call last):
+            ...
+        ValueError: During predicate truncate must be a polars duration string such as '1d'; got 'daily',
+        not a polars duration string.
+    """
+
+    opens: str
+    closes: str
+    start_inclusive: bool = True
+    end_inclusive: bool = True
+    truncate: str | None = None
+
+    def __post_init__(self) -> None:
+        for key in ("opens", "closes"):
+            value = getattr(self, key)
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"During predicate '{key}' must name a predicate; got {value!r}.")
+        if self.opens == self.closes:
+            raise ValueError(
+                f"During predicate 'opens' and 'closes' must differ; got '{self.opens}' for both."
+            )
+        if self.truncate is not None and (error := polars_duration_error(self.truncate)) is not None:
+            raise ValueError(
+                f"During predicate truncate must be a polars duration string such as '1d'; got "
+                f"{self.truncate!r}, {error}."
+            )
+
+    @property
+    def input_predicates(self) -> list[str]:
+        return [self.opens, self.closes]
+
+    @property
+    def static(self) -> bool:
+        return False
+
+    @property
+    def is_plain(self) -> bool:
+        return False
+
+
+def _parse_during(name: str, definition: dict[str, Any]) -> DuringPredicateConfig:
+    extra = sorted(set(definition) - {"during"})
+    if extra:
+        raise ValueError(f"Predicate '{name}' defines 'during' together with other keys: {', '.join(extra)}")
+    spec = definition["during"]
+    if not isinstance(spec, dict):
+        raise ValueError(f"Predicate '{name}': 'during' must be a mapping (opens, closes, ...).")
+    return DuringPredicateConfig(**spec)
 
 
 @dataclasses.dataclass
@@ -1358,7 +1756,9 @@ class TaskExtractorConfig:
         KeyError: "Trigger event predicate 'bar' not found in predicates: foo"
     """
 
-    predicates: dict[str, PlainPredicateConfig | DerivedPredicateConfig]
+    predicates: dict[
+        str, PlainPredicateConfig | DerivedPredicateConfig | WithinPredicateConfig | DuringPredicateConfig
+    ]
     trigger: EventConfig
     windows: dict[str, WindowConfig] | None
     label_window: str | None = None
@@ -1637,11 +2037,16 @@ class TaskExtractorConfig:
                     f"Something referenced predicate '{pred}' that wasn't defined in the configuration."
                 )
 
-            if "expr" in all_predicates[pred]:
-                stack = list(DerivedPredicateConfig(**all_predicates[pred]).input_predicates)
+            inputs = _derived_inputs(pred, all_predicates[pred])
+            if inputs is not None:
+                stack = list(inputs)
+                expanded = set()  # so a cyclic definition reaches the DAG check instead of looping here
 
                 while stack:
                     nested_pred = stack.pop()
+
+                    if nested_pred in special_predicates:  # e.g. a within predicate counting _ANY_EVENT
+                        continue
 
                     if nested_pred not in all_predicates:
                         raise KeyError(
@@ -1649,10 +2054,12 @@ class TaskExtractorConfig:
                             "configuration."
                         )
 
-                    # if nested_pred is a DerivedPredicateConfig, unpack input_predicates and add to stack
-                    if "expr" in all_predicates[nested_pred]:
-                        derived_config = DerivedPredicateConfig(**all_predicates[nested_pred])
-                        stack.extend(derived_config.input_predicates)
+                    # if nested_pred is derived (expr, within, during), unpack its inputs and add to stack
+                    nested_inputs = _derived_inputs(nested_pred, all_predicates[nested_pred])
+                    if nested_inputs is not None:
+                        if nested_pred not in expanded:
+                            expanded.add(nested_pred)
+                            stack.extend(nested_inputs)
                         referenced_predicates.add(nested_pred)  # also add itself to referenced_predicates
                     else:
                         # if nested_pred is a PlainPredicateConfig, only add it to referenced_predicates
@@ -1664,6 +2071,10 @@ class TaskExtractorConfig:
         for n, p in predicates_to_parse.items():
             if "expr" in p:
                 predicate_objs[n] = DerivedPredicateConfig(**p)
+            elif isinstance(p, dict) and _is_spec_key(p, "within"):
+                predicate_objs[n] = _parse_within(n, p)
+            elif isinstance(p, dict) and _is_spec_key(p, "during"):
+                predicate_objs[n] = _parse_during(n, p)
             else:
                 if isinstance(p, str):
                     raise ValueError(
@@ -1708,6 +2119,7 @@ class TaskExtractorConfig:
         """
 
         dag_relationships = []
+        within_predicates = []
 
         for name, predicate in self.predicates.items():
             if re.match(r"^\w+$", name) is None:
@@ -1718,9 +2130,13 @@ class TaskExtractorConfig:
             match predicate:
                 case PlainPredicateConfig():
                     pass
-                case DerivedPredicateConfig():
+                case DerivedPredicateConfig() | DuringPredicateConfig():
                     for pred in predicate.input_predicates:
                         dag_relationships.append((pred, name))
+                case WithinPredicateConfig():
+                    within_predicates.append(name)
+                    if predicate.of not in SPECIAL_PREDICATES:
+                        dag_relationships.append((predicate.of, name))
                 case _:
                     raise ValueError(
                         f"Invalid predicate configuration for '{name}': {predicate}. "
@@ -1739,7 +2155,25 @@ class TaskExtractorConfig:
                 f"Missing {len(missing_predicates)} relationships: " + "; ".join(missing_predicates)
             )
 
+        for name in within_predicates:
+            of = self.predicates[name].of
+            if of in self.predicates and self.predicates[of].static:
+                raise ValueError(
+                    f"Within predicate '{name}' counts the static predicate '{of}', which has no timestamp; "
+                    f"combine it with and(...) instead."
+                )
+        for name, predicate in self.predicates.items():
+            if isinstance(predicate, DuringPredicateConfig):
+                for pred in predicate.input_predicates:
+                    if self.predicates[pred].static:
+                        raise ValueError(
+                            f"During predicate '{name}' uses the static predicate '{pred}', which has no "
+                            "timestamp."
+                        )
+
         self._predicate_dag_graph = nx.DiGraph(dag_relationships)
+        # A within predicate counting a special predicate (e.g. _ANY_EVENT) has no edge but is evaluated.
+        self._predicate_dag_graph.add_nodes_from(within_predicates)
         if not nx.is_directed_acyclic_graph(self._predicate_dag_graph):
             raise ValueError(
                 "Predicate graph is not a directed acyclic graph!\n"

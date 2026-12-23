@@ -153,6 +153,129 @@ demographic's value applies to all of the subject's events.
 >   row. For example, two high potassium measurements at one timestamp count 2 for `high_potassium` but 1
 >   for `and(creatinine, high_potassium)`.
 
+#### {py:class}`aces.config.WithinPredicateConfig`: Counts of Another Predicate Around Each Event
+
+A `within` predicate is true at an event when another predicate occurs a given number of times in a window
+relative to that event's timestamp. Combined with the event in `and(...)`, it qualifies that event, e.g. "a heart
+failure diagnosis confirmed by another one within a year", "a diagnosis with no type 1 diabetes recorded before
+it", or "a diagnosis at age 18 or older". This differs from a window constraint (`has`), which is anchored at the
+trigger or a window boundary: a `within` predicate is anchored at every event, so it can qualify the label event
+anywhere in the target window.
+
+```yaml
+predicates:
+  hf: {code: {regex: ^DIAGNOSIS//ICD//10CM//I50}}
+  t1dm: {code: {regex: ^DIAGNOSIS//ICD//10CM//E10}}
+  birth: {code: MEDS_BIRTH}
+  hf_again_within_1y:
+    within: {of: hf, start: 1d, end: 365d} # at least 1 (the default) other hf 1-365 days later
+  no_t1dm_before:
+    within: {of: t1dm, start: null, end: 0d, max: 0} # none on or before the event
+  adult:
+    within: {of: birth, start: null, end: -6570d, truncate: 1y} # YEAR(event) - YEAR(birth) >= 18
+  hf_confirmed: {expr: 'and(hf, hf_again_within_1y, no_t1dm_before, adult)'}
+```
+
+Fields of `within`:
+
+- `of` (required): the predicate counted: a plain or derived predicate, another `within` predicate, or one
+  of `_ANY_EVENT`, `_RECORD_START`, `_RECORD_END`. It cannot be a static predicate (use `and(...)`).
+- `start`, `end`: the window bounds relative to the event's timestamp `t`, as durations with an optional
+  leading `-` (`-30d`, `1d 12h`, `0d`), or `null` for no bound. Defaults: `null`.
+- `start_inclusive`, `end_inclusive`: whether an `of` event exactly at `t + start` / `t + end` counts.
+  Defaults: `true`.
+- `min`, `max`: the predicate is true when the count is in `[min, max]`. `min` defaults to 1, or to 0 when
+  `max` is given (`max: 0` alone means "absent"); `max` defaults to no upper bound.
+- `truncate`: an optional [polars duration](https://docs.pola.rs/api/python/stable/reference/expressions/api/polars.Expr.dt.truncate.html)
+  (`1d`, `1h`, `1y`) to which every timestamp, the event's and the counted ones', is floored first. With
+  `truncate: 1d`, `start: -1d, end: 1d` means the previous, same or next calendar day (OMOP-style dates). It
+  must be more than zero and at most about 292 years.
+
+Semantics:
+
+1. The count sums the `of` column over the subject's rows in the window: plain predicates count matching
+   measurements (two rows at one timestamp count twice), derived predicates count timestamps (they are 0/1),
+   and `_ANY_EVENT` counts timestamps with an event other than `MEDS_BIRTH`.
+2. If the window contains `t` (e.g. `start: null, end: 0d`), the event's own `of` count is included; use
+   `end: 0d, end_inclusive: false` for "strictly before".
+3. Like the other derived predicates, it is evaluated per `(subject_id, timestamp)` row, after the plain
+   predicates and before the windows, and only at rows that exist; null-time (static) rows get 0. A zero-length
+   window (`start == end`) needs both bounds inclusive; `start > end` and `min: 0` without `max` (always true)
+   are rejected.
+4. Used inside `and(event, ...)`, it is non-zero only at that event's rows and the result does not depend on
+   which other rows exist. Used on its own (as the trigger, the label or in `has`), it is evaluated at every
+   row, including rows that match no predicate, so ACES does not prune such rows for that task (nor when it is
+   counted by another `within` predicate). Window summaries still list every predicate column; for `within`
+   columns, and predicates derived from them, those counts are counts of the rows that exist.
+
+A plain predicate can still filter a MEDS column named `within`, as any other extra column: with `code` present,
+`within: night` or `within: {regex: ...}` is a column filter, not a `within` predicate.
+
+#### {py:class}`aces.config.DuringPredicateConfig`: Whether Each Event Lies Inside an Interval
+
+A `during` predicate is true at an event that lies inside an interval opened by one predicate and closed by
+another, such as a hospital stay. Combined with the event in `and(...)`, it qualifies that event, e.g. "a
+diabetic ketoacidosis diagnosis recorded during an inpatient or emergency stay":
+
+```yaml
+predicates:
+  admission: {code: {regex: ^HOSPITAL_ADMISSION}}
+  discharge: {code: {regex: ^HOSPITAL_DISCHARGE}}
+  ed_registration: {code: ED_REGISTRATION}
+  ed_out: {code: ED_OUT}
+  dka: {code: {regex: '^DIAGNOSIS//ICD//10CM//E1[013]1'}}
+  in_hospital:
+    during: {opens: admission, closes: discharge}
+  in_ed:
+    during: {opens: ed_registration, closes: ed_out}
+  in_stay: {expr: 'or(in_hospital, in_ed)'}
+  dka_in_stay: {expr: 'and(dka, in_stay)'}
+```
+
+Fields of `during`:
+
+- `opens`, `closes` (required): the predicates whose events open and close the interval. They must differ
+  and cannot be static.
+- `start_inclusive`, `end_inclusive`: whether an event at the opening / closing timestamp is inside.
+  Defaults: `true` (so a diagnosis timed at the discharge of its stay is inside the stay).
+- `truncate`: an optional polars duration (`1d`) to which every timestamp is floored first; with `1d`, events
+  anywhere on the admission or discharge day are inside, as with OMOP visit dates. It must be more than zero
+  and at most about 292 years.
+
+Semantics: the interval state is a forward scan over each subject's (truncated) timestamps. At a timestamp
+with `a` opens and `b` closes events (the sums of the two predicates' columns there), the interval is open
+afterwards if `a > b`, closed if `a < b`, and unchanged if `a = b`. Without ties this is the latest event: an
+`opens` while already inside keeps the interval open and a single `closes` closes it. Ties, which date-only
+data makes common, are read from the state before the timestamp: the closes first end the interval that was
+open, each further close ends a zero-length interval with one of the opens, and an open left over starts a
+new interval. So with `truncate: 1d`:
+
+| before day D | on day D                               | after day D |
+| ------------ | -------------------------------------- | ----------- |
+| inside       | a stay closes, the next one opens      | inside      |
+| outside      | a one-day stay                         | outside     |
+| inside       | a stay closes, a one-day stay          | outside     |
+| outside      | a one-day visit and a longer stay open | inside      |
+
+With `truncate`, all events on one day are one timestamp: their order within the day is not used. Every
+event of a plain predicate counts, duplicates included, so a tie depends on what `opens` and `closes` match (a
+derived `and()`/`or()` counts once per timestamp, as its column is 0 or 1). `opens` and `closes`
+work best as clean start and end events of one kind of interval. If `opens` also matches events that are not
+interval starts (e.g. drug administrations), then an `opens` on the day an open interval closes keeps it open,
+and more `opens` than `closes` on a day open it.
+
+An event at time `t` is inside if the interval was open before `t` and nothing closes at `t` (or
+`end_inclusive`), or if something opens at `t` (and `start_inclusive`) and the interval is open after `t`, or
+if both flags are set and something opens and closes at `t` (a zero-length interval). Like other derived
+predicates, it is evaluated per `(subject_id, timestamp)` row, only at rows that exist, and is 0 on null-time
+rows. Used inside `and(event, ...)` its value does not depend on which other rows exist; used on its own (as
+the trigger, the label or in `has`), or as an input of another `during` predicate, it makes ACES keep every row
+for that task (no pruning). Window summaries count `during` columns, and predicates derived from them, over the
+rows that exist.
+
+A plain predicate can still filter a MEDS column named `during`, as any other extra column: with `code` present,
+`during: night` or `during: {regex: ...}` is a column filter, not a `during` predicate.
+
 ______________________________________________________________________
 
 ### Events: {py:class}`aces.config.EventConfig`
