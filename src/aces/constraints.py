@@ -9,6 +9,44 @@ from .types import ANY_EVENT_COLUMN
 logger = logging.getLogger(__name__)
 
 
+def violates_constraint(col: str, bounds: tuple[int | None, int | None]) -> pl.Expr:
+    """An expression that is true where the count in ``col`` falls outside ``bounds`` (both inclusive).
+
+    A null count gives null, which ``check_constraints`` drops like a violation.
+
+    Args:
+        col: The predicate column, or ``*`` for any event.
+        bounds: The lower and upper bound; either may be ``None`` for no bound, but not both.
+
+    Raises:
+        ValueError: If both bounds are ``None`` or the upper bound is below the lower bound.
+
+    Examples:
+        >>> df = pl.DataFrame({"A": [0, 1, 2, None], "_ANY_EVENT": [1, 2, 3, 4]})
+        >>> df.select(violates_constraint("A", (1, 1)), violates_constraint("*", (None, 2))).rows()
+        [(True, False), (False, False), (True, True), (None, True)]
+        >>> violates_constraint("A", (None, None))
+        Traceback (most recent call last):
+            ...
+        ValueError: Invalid constraint for 'A': None - None
+    """
+    valid_min_inc, valid_max_inc = bounds
+    if (valid_min_inc is None and valid_max_inc is None) or (
+        valid_min_inc is not None and valid_max_inc is not None and valid_max_inc < valid_min_inc
+    ):
+        raise ValueError(f"Invalid constraint for '{col}': {valid_min_inc} - {valid_max_inc}")
+
+    if col == "*":
+        col = ANY_EVENT_COLUMN
+
+    drop_expr = pl.lit(False)
+    if valid_min_inc is not None:
+        drop_expr = drop_expr | (pl.col(col) < valid_min_inc)
+    if valid_max_inc is not None:
+        drop_expr = drop_expr | (pl.col(col) > valid_max_inc)
+    return drop_expr.alias(col)
+
+
 def check_constraints(
     window_constraints: dict[str, tuple[int | None, int | None]], summary_df: pl.DataFrame
 ) -> pl.DataFrame:
@@ -95,19 +133,7 @@ def check_constraints(
     should_drop = pl.lit(False)
 
     for col, (valid_min_inc, valid_max_inc) in window_constraints.items():
-        if (valid_min_inc is None and valid_max_inc is None) or (
-            valid_min_inc is not None and valid_max_inc is not None and valid_max_inc < valid_min_inc
-        ):
-            raise ValueError(f"Invalid constraint for '{col}': {valid_min_inc} - {valid_max_inc}")
-
-        if col == "*":
-            col = ANY_EVENT_COLUMN
-
-        drop_expr = pl.lit(False)
-        if valid_min_inc is not None:
-            drop_expr = drop_expr | (pl.col(col) < valid_min_inc)
-        if valid_max_inc is not None:
-            drop_expr = drop_expr | (pl.col(col) > valid_max_inc)
+        drop_expr = violates_constraint(col, (valid_min_inc, valid_max_inc))
 
         logger.info(
             f"Excluding {summary_df.select(drop_expr.sum()).item():,} rows "

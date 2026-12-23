@@ -179,6 +179,80 @@ shape: (2, 8)
 └────────────┴────────────┴───────┴────────────┴────────────┴────────────┴────────────┴────────────┘
 ```
 
+### Window Stats
+
+The output above keeps only the columns of the labels for MEDS. To also save the start, end, and predicate counts of every window of every trigger event, pass `window_stats_dir`. This works for every data standard:
+
+```bash
+aces-cli cohort_name="readmission" cohort_dir="sample_configs/" data.standard=meds data.path="sample_data/meds_sample/train/0.parquet" window_stats_dir="window_stats/" window_stats_format=long
+```
+
+`window_stats_format=wide` (the default) saves one row per trigger event, with one struct column per node of the window tree, as `query` returns it. `window_stats_format=long` saves one row per trigger event and node instead:
+
+| column                                  | meaning                                                                                     |
+| --------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `subject_id`, `prediction_time`, ...    | the trigger event's key and labels, named as in the main output (repeated on each row)      |
+| `trigger`                               | the time of the trigger event                                                               |
+| `node`                                  | the node of the window tree, e.g. `gap.end`                                                 |
+| `window`                                | the task window when the edge into the node is that whole window; null for connecting edges |
+| `timestamp_at_start`/`timestamp_at_end` | the start and end of the edge                                                               |
+| one column per predicate                | its count over the edge                                                                     |
+
+The key columns carry the names of the main output, which depend on the data standard: for MEDS, the CLI renames `index_timestamp` and `label` to `prediction_time` and `boolean_value`; for the other standards, and in Python, they keep their names. The long stats join onto the labels on `subject_id` and that time column (`prediction_time` or `index_timestamp`); where two trigger events share it, `trigger` tells them apart. In Python, `aces.window_stats.window_stats_long(query(cfg, predicates_df), cfg)` gives the same rows, with the column names `query` returns.
+
+### Node Stats
+
+To follow a run node by node, pass `node_stats_dir`. While the query runs, ACES writes one file per node of the window tree to `<node_stats_dir>/<cohort_name>/`, as soon as it has checked the window into that node:
+
+```bash
+aces-cli cohort_name="readmission" cohort_dir="sample_configs/" data.standard=meds data.path="sample_data/meds_sample/train/0.parquet" node_stats_dir="node_stats/"
+```
+
+```plaintext
+node_stats/readmission/00_trigger.parquet
+node_stats/readmission/01_gap.end.parquet
+node_stats/readmission/02_hosp_stay.end.parquet
+...
+```
+
+ACES finishes a node's whole subtree before it starts the node's next sibling, so the files of a finished branch can be read while the other branches still run. Files are numbered in the order they are computed and appear atomically: a file that exists is complete. Each node file has one row per trigger event that reached the node, i.e. that passed every window above it:
+
+| column                                  | meaning                                                                                       |
+| --------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `subject_id`, `trigger`                 | the trigger event                                                                             |
+| `node`, `window`                        | as in the long window stats                                                                   |
+| `timestamp_at_start`/`timestamp_at_end` | the start and end of the edge into the node                                                   |
+| one column per predicate                | its count over the edge                                                                       |
+| `passed`                                | whether the window met its constraints and closed                                             |
+| `failed`                                | the constraints it broke (e.g. `_ANY_EVENT ≥ 10`), and `no next discharge` if it never closed |
+
+`00_trigger.parquet` lists every trigger event. A trigger event that failed a window has no rows below it, and one that passed may still be dropped by a sibling branch; the trigger events that passed every node are the rows of the labels. In Python, pass `on_node=aces.node_stats.NodeStatsWriter(cfg, directory)` to `query`, or any function of the node and its rows.
+
+### Window Tree
+
+`aces-tree` draws the window tree of a task configuration top-down from the trigger, with sibling branches ordered by time. Each edge is labeled with how its node is reached from its parent and, when the edge is a whole task window, with the window's name. The index time is marked on its node, and a legend under the tree lists each window's constraints and label.
+
+```bash
+aces-tree sample_configs/inhospital_mortality.yaml
+```
+
+```plaintext
+         trigger: admission
+      ┌───────────┴───────────┐
+      │ +24h                  │ +2d
+  input.end                   │ gap
+(index time)               gap.end
+      │ ← record start        │ → next discharge_or_death
+      │ input                 │ target
+ input.start             target.end
+
+input   _ANY_EVENT ≥ 5
+gap     admission = 0, discharge = 0, death = 0
+target  label: death
+```
+
+With `--node_stats <node_stats_dir>/<cohort_name>` (several directories for a sharded run), each node also shows how many of the trigger events that reached it passed its window, or `pending` while it is still running, and the last line counts the cohort.
+
 ______________________________________________________________________
 
 ## Detailed Instructions
