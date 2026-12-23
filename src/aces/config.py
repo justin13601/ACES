@@ -692,14 +692,20 @@ class DuringPredicateConfig:
     """A predicate that is true at an event that lies inside an interval opened by one predicate and closed by
     another, e.g. a diagnosis recorded during a hospital stay.
 
-    At each ``(subject_id, timestamp)`` row ``t``, let ``o`` be the latest ``opens`` event at or before ``t``
-    and ``c`` the latest ``closes`` event strictly before ``t``. The predicate is ``1`` if ``o`` exists and
-    ``c`` does not, or ``c < o``; else ``0``. So a row at the opening timestamp is inside
-    (``start_inclusive``) and a row at the closing timestamp is inside (``end_inclusive``); setting either to
-    ``False`` excludes it.
-    A close and an open at the same timestamp leave the interval closed after that timestamp. With
-    ``truncate`` (a polars duration such as ``"1d"``), every timestamp is first floored to that unit, as in
-    OMOP's visit dates.
+    The state is a forward scan over each subject's timestamps (floored to ``truncate`` first, if set, as with
+    OMOP's visit dates). With ``a`` and ``b`` the numbers of ``opens`` and ``closes`` events at a timestamp
+    (the sums of their columns), the interval is open after it if ``a > b``, closed if ``a < b``, and as it
+    was before if ``a == b``. Without ties this is the last event: an ``opens`` opens the interval (a second
+    one keeps it open) and a ``closes`` closes it. At a tie the closes first end the interval open before,
+    each further close ends a zero-length interval with one of the opens, and an open left over starts an
+    interval that stays open: a stay that closes on the day the next one opens leaves the interval open, a
+    one-day stay leaves it closed.
+
+    A row at ``t`` is ``1`` if the interval was open before ``t`` and nothing closes at ``t``, or it was open
+    and something closes at ``t`` with ``end_inclusive``, or something opens at ``t`` with ``start_inclusive``
+    and the interval is open after ``t`` (or with ``end_inclusive`` too, something also closes at ``t``: a
+    zero-length interval); else ``0``. So a row at the opening timestamp is inside (``start_inclusive``) and a
+    row at the closing timestamp is inside (``end_inclusive``); setting either to ``False`` excludes it.
 
     It is a derived predicate: it is evaluated after the plain predicates, in the topological order of the
     predicate graph, only at rows that already exist, and is ``0`` on null-time (static) rows. Combine it with

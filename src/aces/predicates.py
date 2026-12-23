@@ -29,8 +29,6 @@ logger = logging.getLogger(__name__)
 NON_BIRTH_EVENTS_COLUMN = "non-birth events"
 # Temporary row key of a within predicate; a space keeps it apart from every predicate name (``\w+``).
 WITHIN_ROW_COLUMN = "within row"
-# Temporary row key of a during predicate; a space keeps it apart from every predicate name (``\w+``).
-DURING_ROW_COLUMN = "during row"
 
 
 def direct_load_plain_predicates(
@@ -756,9 +754,13 @@ def add_during_predicate(data: pl.DataFrame, name: str, cfg: DuringPredicateConf
     """Adds the column ``name`` of a during predicate to a predicates dataframe sorted by subject and
     timestamp.
 
-    At each row with a timestamp ``t`` (floored to ``cfg.truncate`` if set), it is 1 if the subject's latest
-    ``opens`` event at or before ``t`` is later than their latest ``closes`` event before ``t`` (inclusivity
-    per ``cfg``). Null-time rows get 0. Rows and their order are unchanged.
+    One forward scan per subject over its (floored, if ``cfg.truncate`` is set) timestamps: with ``a`` and
+    ``b`` the sums of the ``opens`` and ``closes`` columns at a timestamp, the interval is open after it if
+    ``a > b``, closed if ``a < b`` and as before it if ``a == b``. A row at ``t`` is inside if the interval
+    was open before ``t`` and nothing closes at ``t`` (or ``end_inclusive``), or something opens at ``t``
+    (``start_inclusive``) and the interval is open after ``t`` (or a zero-length interval: ``end_inclusive``
+    and something also closes at ``t``). See ``DuringPredicateConfig``. Null-time rows get 0. Rows and their
+    order are unchanged.
 
     Examples:
         >>> from datetime import datetime
@@ -789,43 +791,68 @@ def add_during_predicate(data: pl.DataFrame, name: str, cfg: DuringPredicateConf
         >>> cfg = DuringPredicateConfig(opens="adm", closes="dis", truncate="1d")
         >>> add_during_predicate(data, "in_stay", cfg)["in_stay"].to_list()
         [0, 1, 1, 1, 1, 1, 1, 0]
+
+        Stays at day resolution: the Jan 1-3 stay closes on the day the Jan 3-6 stay opens, so the second stay
+        is open after Jan 3; the one-day stay on Jan 8 is closed after Jan 8:
+
+        >>> days = pl.DataFrame({
+        ...     "subject_id": [1] * 7,
+        ...     "timestamp": [datetime(2020, 1, d) for d in (1, 3, 4, 6, 7, 8, 9)],
+        ...     "adm": [1, 1, 0, 0, 0, 1, 0],
+        ...     "dis": [0, 1, 0, 1, 0, 1, 0],
+        ... })
+        >>> cfg = DuringPredicateConfig(opens="adm", closes="dis")
+        >>> add_during_predicate(days, "in_stay", cfg)["in_stay"].to_list()
+        [1, 1, 1, 1, 0, 1, 0]
     """
-    ts = pl.col("timestamp")
+    ts, subject = pl.col("timestamp"), pl.col("subject_id")
     t = ts.dt.truncate(cfg.truncate) if cfg.truncate else ts
-    data = data.with_row_index(DURING_ROW_COLUMN)
-    rows = data.filter(ts.is_not_null())
-    queries = rows.select(DURING_ROW_COLUMN, "subject_id", t.alias("__during_t"))
-
-    def latest(column: str, inclusive: bool) -> pl.Series:
-        """The latest (floored) time of a ``column`` event before each row's time (or at it, if inclusive)."""
-        events = (
-            rows.filter(pl.col(column) > 0)
-            .select("subject_id", t.alias("__during_e"))
-            .unique(maintain_order=True)
-        )
-        # Both sides are sorted by time within each subject, which polars cannot check with `by`.
-        joined = queries.join_asof(
-            events,
-            left_on="__during_t",
-            right_on="__during_e",
-            by="subject_id",
-            strategy="backward",
-            allow_exact_matches=inclusive,
-            check_sortedness=False,
-        )
-        return joined["__during_e"]
-
-    opened = latest(cfg.opens, cfg.start_inclusive)
-    closed = latest(cfg.closes, not cfg.end_inclusive)
-    inside = opened.is_not_null() & (closed.is_null() | (closed < opened))
-
-    values = queries.select(DURING_ROW_COLUMN).with_columns(inside.cast(PRED_CNT_TYPE).alias(name))
-    return (
-        data.drop(name, strict=False)
-        .join(values, on=DURING_ROW_COLUMN, how="left", maintain_order="left")
-        .with_columns(pl.col(name).fill_null(0))
-        .drop(DURING_ROW_COLUMN)
+    # The rows are sorted by subject and timestamp, so the rows of one subject and (floored) timestamp are
+    # consecutive: a step of the forward scan. Steps are found from run boundaries and summed with cumulative
+    # sums, so the scan is linear and needs no hashing. Null-time rows count nothing and get 0.
+    counted = pl.when(ts.is_not_null())
+    rows = data.select(
+        subject.alias("s"),
+        t.alias("t"),
+        counted.then(pl.col(cfg.opens).cast(pl.Int64)).otherwise(0).fill_null(0).alias("a"),
+        counted.then(pl.col(cfg.closes).cast(pl.Int64)).otherwise(0).fill_null(0).alias("b"),
     )
+    s_, t_ = pl.col("s"), pl.col("t")
+    new_subject = s_.ne_missing(s_.shift(1)).fill_null(True)
+    first = new_subject | t_.ne_missing(t_.shift(1)).fill_null(True)
+    last = (s_.ne_missing(s_.shift(-1)) | t_.ne_missing(t_.shift(-1))).fill_null(True)
+    rows = rows.with_columns(
+        new_subject.alias("new subject"),
+        first.alias("first"),
+        last.alias("last"),
+        (first.cum_sum() - 1).alias("step"),
+        pl.col("a").cum_sum().alias("cum a"),
+        pl.col("b").cum_sum().alias("cum b"),
+    )
+
+    # One row per step (its last row): the numbers of opens (a) and closes (b) events at that timestamp.
+    steps = rows.filter("last").select(
+        "t",
+        (pl.col("cum a") - pl.col("cum a").shift(1).fill_null(0)).alias("a"),
+        (pl.col("cum b") - pl.col("cum b").shift(1).fill_null(0)).alias("b"),
+        rows.filter("first")["new subject"],
+    )
+    a, b, starts = pl.col("a"), pl.col("b"), pl.col("new subject")
+    # Open after the step if a > b, closed if a < b, unchanged (null, filled forward) if equal; each subject
+    # starts closed, so the fill never crosses subjects.
+    after = pl.when(a > b).then(True).when(a < b).then(False)
+    after = pl.when(starts).then(after.fill_null(False)).otherwise(after).forward_fill()
+    steps = steps.with_columns(after.alias("q"))
+    q = pl.col("q")
+    p = pl.when(starts).then(False).otherwise(q.shift(1))  # the state before the step
+    start, end = pl.lit(cfg.start_inclusive), pl.lit(cfg.end_inclusive)
+    # The second term reads "something opens here, and an interval starting here stays open or is zero-length"
+    # (``q`` already holds when nothing closes here).
+    inside = (p & ((b == 0) | end)) | (start & (a > 0) & (q | (end & (b > 0))))
+    # Null-time rows count nothing, so they are 0 anyway; kept explicit for unsorted null-time rows.
+    values = steps.select((inside & t_.is_not_null()).cast(PRED_CNT_TYPE)).to_series()
+
+    return data.drop(name, strict=False).with_columns(values.gather(rows["step"]).alias(name))
 
 
 def _counted_expr(of: str, columns: list[str]) -> pl.Expr:

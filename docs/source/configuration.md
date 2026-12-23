@@ -227,14 +227,36 @@ Fields of `during`:
   anywhere on the admission or discharge day are inside, as with OMOP visit dates. It must be more than zero
   and at most about 292 years.
 
-Semantics: at an event at time `t`, the predicate is 1 if the latest `opens` event at or before `t` is later
-than the latest `closes` event before `t` (the inclusivity flags turn "at or before" into "before" and vice
-versa). So an `opens` while already inside keeps the interval open, a single `closes` closes it, and an
-interval opened and closed at the same timestamp is closed after it. Like other derived predicates, it is
-evaluated per `(subject_id, timestamp)` row, only at rows that exist, and is 0 on null-time rows. Used inside
-`and(event, ...)` its value does not depend on which other rows exist; used on its own (as the trigger, the label
-or in `has`), or as an input of another `during` predicate, it makes ACES keep every row for that task (no
-pruning). Window summaries count `during` columns, and predicates derived from them, over the rows that exist.
+Semantics: the interval state is a forward scan over each subject's (truncated) timestamps. At a timestamp
+with `a` opens and `b` closes events (the sums of the two predicates' columns there), the interval is open
+afterwards if `a > b`, closed if `a < b`, and unchanged if `a = b`. Without ties this is the latest event: an
+`opens` while already inside keeps the interval open and a single `closes` closes it. Ties, which date-only
+data makes common, are read from the state before the timestamp: the closes first end the interval that was
+open, each further close ends a zero-length interval with one of the opens, and an open left over starts a
+new interval. So with `truncate: 1d`:
+
+| before day D | on day D                               | after day D |
+| ------------ | -------------------------------------- | ----------- |
+| inside       | a stay closes, the next one opens      | inside      |
+| outside      | a one-day stay                         | outside     |
+| inside       | a stay closes, a one-day stay          | outside     |
+| outside      | a one-day visit and a longer stay open | inside      |
+
+With `truncate`, all events on one day are one timestamp: their order within the day is not used. Every
+event of a plain predicate counts, duplicates included, so a tie depends on what `opens` and `closes` match (a
+derived `and()`/`or()` counts once per timestamp, as its column is 0 or 1). `opens` and `closes`
+work best as clean start and end events of one kind of interval. If `opens` also matches events that are not
+interval starts (e.g. drug administrations), then an `opens` on the day an open interval closes keeps it open,
+and more `opens` than `closes` on a day open it.
+
+An event at time `t` is inside if the interval was open before `t` and nothing closes at `t` (or
+`end_inclusive`), or if something opens at `t` (and `start_inclusive`) and the interval is open after `t`, or
+if both flags are set and something opens and closes at `t` (a zero-length interval). Like other derived
+predicates, it is evaluated per `(subject_id, timestamp)` row, only at rows that exist, and is 0 on null-time
+rows. Used inside `and(event, ...)` its value does not depend on which other rows exist; used on its own (as
+the trigger, the label or in `has`), or as an input of another `during` predicate, it makes ACES keep every row
+for that task (no pruning). Window summaries count `during` columns, and predicates derived from them, over the
+rows that exist.
 
 A plain predicate can still filter a MEDS column named `during`, as any other extra column: with `code` present,
 `during: night` or `during: {regex: ...}` is a column filter, not a `during` predicate.
