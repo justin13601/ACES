@@ -9,7 +9,7 @@ import polars as pl
 from omegaconf import DictConfig
 from polars.exceptions import ColumnNotFoundError
 
-from .config import PlainPredicateConfig, TaskExtractorConfig
+from .config import ChangePredicateConfig, PlainPredicateConfig, TaskExtractorConfig
 from .types import (
     ANY_EVENT_COLUMN,
     END_OF_RECORD_KEY,
@@ -21,6 +21,9 @@ logger = logging.getLogger(__name__)
 
 # Predicate names are word characters only, so this column name cannot clash with a predicate.
 NON_BIRTH_EVENTS_COLUMN = "non-birth events"
+# MEDS values are 32-bit floats, each up to 2**-24 (relative) off the recorded number. A change predicate
+# takes two numbers as equal if they differ by at most this, relative to the larger one.
+VALUE_ROUNDING = 2.0**-22
 
 
 def direct_load_plain_predicates(
@@ -710,7 +713,9 @@ def _unmatched_events_can_match(cfg: TaskExtractorConfig) -> bool:
 
     row = pl.DataFrame({p: [int(broadcast and p in static)] for p in cfg.plain_predicates})
     for name, d in derived.items():  # topological order, as in ``get_predicates_df``
-        row = row.with_columns(d.eval_expr().cast(PRED_CNT_TYPE).alias(name))
+        # A change predicate is only non-zero where its own measurement was taken.
+        expr = pl.lit(0) if isinstance(d, ChangePredicateConfig) else d.eval_expr()
+        row = row.with_columns(expr.cast(PRED_CNT_TYPE).alias(name))
     if any(row[name].item() > 0 for name in derived):
         return True
 
@@ -720,6 +725,166 @@ def _unmatched_events_can_match(cfg: TaskExtractorConfig) -> bool:
     for window in cfg.windows.values():
         used |= window.referenced_predicates | {window.label}
     return bool(static & used)
+
+
+def read_values_from_meds(data_path: Path, predicate: PlainPredicateConfig) -> pl.DataFrame:
+    """The values of the MEDS rows a plain predicate matches, for change predicates.
+
+    Rows without a time or a finite value are left out. Only the columns the predicate needs are read.
+
+    Args:
+        data_path: The path to the MEDS dataset file.
+        predicate: The plain predicate whose matching rows are read.
+
+    Returns:
+        A dataframe with the columns ``subject_id``, ``timestamp`` and ``value``, sorted by subject and time.
+
+    Examples:
+        >>> data = pl.DataFrame({
+        ...     "subject_id": [1, 1, 1, 1, 2],
+        ...     "time": [datetime(2020, 1, 2), datetime(2020, 1, 1), datetime(2020, 1, 1), None,
+        ...              datetime(2020, 1, 1)],
+        ...     "code": ["CREAT", "CREAT", "HR", "CREAT", "CREAT"],
+        ...     "numeric_value": [1.5, 1.0, 80.0, 2.0, None],
+        ... })
+        >>> with tempfile.NamedTemporaryFile(mode="w", suffix=".parquet") as f:
+        ...     data.write_parquet(f.name)
+        ...     read_values_from_meds(Path(f.name), PlainPredicateConfig("CREAT"))
+        shape: (2, 3)
+        ┌────────────┬─────────────────────┬───────┐
+        │ subject_id ┆ timestamp           ┆ value │
+        │ ---        ┆ ---                 ┆ ---   │
+        │ i64        ┆ datetime[μs]        ┆ f64   │
+        ╞════════════╪═════════════════════╪═══════╡
+        │ 1          ┆ 2020-01-01 00:00:00 ┆ 1.0   │
+        │ 1          ┆ 2020-01-02 00:00:00 ┆ 1.5   │
+        └────────────┴─────────────────────┴───────┘
+    """
+    predicate = expand_descendant_codes({"of": predicate}, data_path)["of"]
+    value = pl.col("numeric_value").cast(pl.Float64)
+    return (
+        pl.scan_parquet(data_path)
+        .with_columns(pl.col("code").cast(pl.Utf8))  # as in ``generate_plain_predicates_from_meds``
+        .filter(predicate.MEDS_eval_expr(), pl.col("time").is_not_null(), value.is_finite())
+        .select("subject_id", pl.col("time").alias("timestamp"), value.alias("value"))
+        .sort("subject_id", "timestamp")
+        .collect()
+    )
+
+
+def _baselines(values: pl.DataFrame, cfg: ChangePredicateConfig) -> pl.DataFrame:
+    """The earlier value ``cfg`` compares with, for each (subject, timestamp) in ``values`` that has one."""
+    keys = ["subject_id", "timestamp"]
+    ts, base = pl.col("timestamp"), pl.col("baseline")
+    # One row per subject and timestamp with the lowest, highest or, for "last", mean value recorded there.
+    summary = {"min": pl.Expr.min, "max": pl.Expr.max, "last": pl.Expr.mean}[cfg.vs]
+    # Ratios to a value of 0 or less are meaningless, so for them such a value is no baseline (null).
+    value = pl.when(pl.col("value") > 0).then("value") if cfg.is_ratio else pl.col("value")
+    steps = values.group_by(keys, maintain_order=True).agg(summary(value).alias("baseline"))
+    start, end = cfg.start_offset, cfg.end_offset
+
+    if cfg.vs != "last" and start is not None and start < end:
+        # An end of 0 excludes the row's own timestamp; other bounds are inclusive.
+        return (
+            steps.rolling(
+                ts, period=end - start, offset=start, closed="both" if end else "left", group_by="subject_id"
+            )
+            .agg(summary(base))
+            .filter(base.is_not_null())
+        )
+
+    # Otherwise the baseline can be read off at the latest timestamp in the look-back: the value there, or, if
+    # the look-back has no start, the lowest or highest value up to there.
+    earlier = steps.drop_nulls("baseline")
+    if cfg.vs != "last" and start is None:
+        running = base.cum_min() if cfg.vs == "min" else base.cum_max()
+        earlier = earlier.with_columns(running.over("subject_id"))
+    found = steps.select(*keys, (ts + end).alias("until")).join_asof(
+        earlier.with_columns(ts.alias("seen")).rename({"timestamp": "from"}),
+        left_on="until",
+        right_on="from",
+        by="subject_id",
+        strategy="backward",
+        allow_exact_matches=bool(end),
+        check_sortedness=False,  # sorted by time within each subject, which polars cannot check with `by`
+    )
+    in_look_back = base.is_not_null() if start is None else pl.col("seen") >= ts + start
+    return found.filter(in_look_back).select(*keys, "baseline")
+
+
+def add_change_predicate(
+    data: pl.DataFrame, name: str, cfg: ChangePredicateConfig, values: pl.DataFrame
+) -> pl.DataFrame:
+    """Adds the column ``name`` of a change predicate to a predicates dataframe.
+
+    The column is 1 at the timestamps where some value of the measurement differs enough from the subject's
+    earlier values (see ``ChangePredicateConfig``), else 0. Rows and their order are unchanged.
+
+    Args:
+        data: The predicates dataframe, with one row per ``subject_id`` and ``timestamp``.
+        name: The name of the column to add.
+        cfg: The change predicate.
+        values: The values of the measurement ``cfg.of``, as returned by ``read_values_from_meds``.
+
+    Examples:
+        >>> times = [
+        ...     datetime(2020, 1, 1), datetime(2020, 1, 2), datetime(2020, 1, 3, 12), datetime(2020, 1, 9)
+        ... ]
+        >>> values = pl.DataFrame({"subject_id": 1, "timestamp": times, "value": [0.9, 1.2, 1.5, 1.4]})
+        >>> data = pl.DataFrame({"subject_id": 1, "timestamp": [None, *times]})
+        >>> def change(**kwargs):
+        ...     cfg = ChangePredicateConfig(of="creatinine", **kwargs)
+        ...     return add_change_predicate(data, "change", cfg, values)["change"].to_list()
+
+        At least 0.3 above the lowest value of the previous 48 h (nothing was measured in the 48 h before
+        Jan 9):
+
+        >>> change(vs="min", start="-48h", delta_min=0.3)
+        [0, 0, 1, 1, 0]
+
+        At least 1.5 times the lowest value of the previous 7 days, and of the whole record:
+
+        >>> change(vs="min", start="-7d", ratio_min=1.5)
+        [0, 0, 0, 1, 0]
+        >>> change(vs="min", start=None, ratio_min=1.5)
+        [0, 0, 0, 1, 1]
+
+        Lower than the most recent value:
+
+        >>> change(vs="last", start=None, delta_max=0, max_inclusive=False)
+        [0, 0, 0, 0, 1]
+    """
+    keys = ["subject_id", "timestamp"]
+    value, base = pl.col("value"), pl.col("baseline")
+    lower, upper = cfg.limits
+
+    # Compare the value with baseline + delta or baseline * ratio. The two count as equal if they are as close
+    # as the rounding of 32-bit floats can put them, so that 0.9 -> 1.2 is a rise of 0.3.
+    def compare(limit: float) -> tuple[pl.Expr, pl.Expr]:
+        gap = value - base * limit if cfg.is_ratio else value - base - limit
+        size = pl.max_horizontal(value.abs(), (base * limit).abs() if cfg.is_ratio else base.abs())
+        return gap, size * VALUE_ROUNDING
+
+    hit = pl.lit(True)
+    if lower is not None:
+        gap, rounding = compare(lower)
+        hit = hit & (gap >= -rounding if cfg.min_inclusive else gap > rounding)
+    if upper is not None:
+        gap, rounding = compare(upper)
+        hit = hit & (gap <= rounding if cfg.max_inclusive else gap < -rounding)
+
+    hits = (
+        values.join(_baselines(values, cfg), on=keys, how="inner")
+        .filter(hit)
+        .select(keys)
+        .unique()
+        .with_columns(pl.lit(1, dtype=PRED_CNT_TYPE).alias(name))
+    )
+    return (
+        data.drop(name, strict=False)
+        .join(hits, on=keys, how="left", maintain_order="left")
+        .with_columns(pl.col(name).fill_null(0))
+    )
 
 
 def get_predicates_df(cfg: TaskExtractorConfig, data_config: DictConfig) -> pl.DataFrame:
@@ -953,6 +1118,9 @@ def get_predicates_df(cfg: TaskExtractorConfig, data_config: DictConfig) -> pl.D
 
     # plain predicates
     plain_predicates = cfg.plain_predicates
+    changes = {n: p for n, p in cfg.derived_predicates.items() if isinstance(p, ChangePredicateConfig)}
+    if standard.lower() != "meds" and changes:
+        raise ValueError("'change' predicates read measured values, which only MEDS data provides here.")
     match standard.lower():
         case "direct":
             ts_format = data_config.ts_format
@@ -989,6 +1157,7 @@ def get_predicates_df(cfg: TaskExtractorConfig, data_config: DictConfig) -> pl.D
     # derived predicates
     logger.info("Loaded plain predicates. Generating derived predicate columns...")
     static_variables = [pred for pred in cfg.plain_predicates if cfg.plain_predicates[pred].static]
+    values = {}  # the measured values change predicates compare, by plain predicate; kept while still needed
     for name, code in cfg.derived_predicates.items():
         if any(x in static_variables for x in code.input_predicates):
             data = data.with_columns(
@@ -1000,7 +1169,15 @@ def get_predicates_df(cfg: TaskExtractorConfig, data_config: DictConfig) -> pl.D
                     for static_var in static_variables
                 ]
             )
-        data = data.with_columns(code.eval_expr().cast(PRED_CNT_TYPE).alias(name))
+        if isinstance(code, ChangePredicateConfig):
+            changes.pop(name)
+            if code.of not in values:
+                values[code.of] = read_values_from_meds(data_path, plain_predicates[code.of])
+            data = add_change_predicate(data, name, code, values[code.of])
+            if not any(other.of == code.of for other in changes.values()):
+                del values[code.of]
+        else:
+            data = data.with_columns(code.eval_expr().cast(PRED_CNT_TYPE).alias(name))
         logger.info(f"Added predicate column '{name}'.")
         predicate_cols.append(name)
 
