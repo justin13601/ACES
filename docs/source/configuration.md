@@ -153,6 +153,64 @@ demographic's value applies to all of the subject's events.
 >   row. For example, two high potassium measurements at one timestamp count 2 for `high_potassium` but 1
 >   for `and(creatinine, high_potassium)`.
 
+#### {py:class}`aces.config.ChangePredicateConfig`: A Measurement Compared With Earlier Ones
+
+A `change` predicate is true at a measurement whose value differs enough from the same subject's earlier values
+of that measurement. For example, the creatinine part of the KDIGO definition of acute kidney injury: a rise of at
+least 0.3 mg/dL within 48 hours, or to at least 1.5 times the lowest value of the previous 7 days:
+
+```yaml
+predicates:
+  creatinine: {code: LAB//creatinine//mg/dL}
+  creatinine_up_0_3_in_48h:
+    change: {of: creatinine, vs: min, start: -48h, delta_min: 0.3}
+  creatinine_1_5x_in_7d:
+    change: {of: creatinine, vs: min, start: -7d, ratio_min: 1.5}
+  creatinine_rise_kdigo: {expr: 'or(creatinine_up_0_3_in_48h, creatinine_1_5x_in_7d)'}
+```
+
+Falls use the upper limits: `{of: hemoglobin, vs: max, start: -24h, delta_max: -2}` is a fall of at least 2 from the
+highest value of the previous 24 hours, and `{of: fio2, vs: last, start: -24h, delta_max: -0.2}` one of at least 0.2
+from the most recent value.
+
+Fields of `change`:
+
+- `of` (required): the measurement: a plain, non-static predicate whose matching rows give the values.
+- `vs` (required): the earlier value to compare with (the baseline): the lowest (`min`), highest (`max`) or
+  most recent (`last`) one in the look-back.
+- `start` (required), `end`: the look-back relative to the measurement's timestamp `t`, as zero or negative durations.
+  Both ends are inclusive, but values at `t` itself never count. `start: null` means the whole record; `end`
+  defaults to `0d`. In durations `m` is minutes; write months and years in days (`-365d`).
+- `delta_min`, `delta_max`: limits on the difference `value - baseline`.
+- `ratio_min`, `ratio_max`: limits on the ratio `value / baseline`. Give limits on the difference or on the ratio,
+  not on both.
+- `min_inclusive`, `max_inclusive`: whether a change equal to the lower / upper limit counts. Defaults: `true`
+  (unlike `value_min`/`value_max` of plain predicates, which are exclusive by default).
+
+Semantics:
+
+1. A `change` predicate only looks back. Without an earlier value in the look-back it is 0, so 0 means "no such change
+   seen", not "no change".
+2. It is a derived predicate, 0 or 1 per `(subject_id, timestamp)` row. If several values share a timestamp, each is
+   compared with the same baseline and one that meets the limits is enough. So two `change` predicates that
+   exclude each other for one value (e.g. ratios of 1.5 to below 2, and of 2 or more) can both be 1 at such a
+   timestamp, and `and(...)` of two of them may be met by two different values.
+3. If several values share the most recent earlier timestamp, `last` is their mean, as their order is unknown.
+4. Missing values (null, NaN, infinite) are ignored on both sides. For ratios, earlier values of 0 or less are ignored
+   too.
+5. Values are compared as stored: `of` must match one quantity in one unit. Changes between two codes or units are
+   only seen if one predicate matches both (e.g. `code: {any: [...]}`) and their unit is the same.
+6. A change equal to a limit up to the rounding of 32-bit floats, the MEDS value type, counts as equal to it. So 0.9 to
+   1.2 is a rise of 0.3.
+7. A value filter on `of` (`value_min`, `value_max`) applies to both sides. Use it to drop implausible values and
+   sentinels, not for a threshold on the later value, for which `and(...)` with a second plain predicate works.
+8. The predicate is true at every measurement that meets the limits against its own look-back, not only at the first
+   one, and it becomes false once the baseline moves up.
+
+It is only non-zero where `of` was measured, so ACES can prune other rows however the predicate is used. It reads
+values, so it is only supported for MEDS data. A plain predicate can still filter a MEDS column named `change`:
+with `code` present, `change: up` or `change: {regex: ...}` is a column filter.
+
 ______________________________________________________________________
 
 ### Events: {py:class}`aces.config.EventConfig`
