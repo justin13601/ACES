@@ -625,6 +625,29 @@ class WithinPredicateConfig:
             )
 
     @property
+    def looks_ahead(self) -> bool:
+        """Whether an event later than the evaluated row's timestamp can be counted.
+
+        That is the case when the window has no end, ends after the row, or, with ``truncate``, ends at the
+        row's (floored) timestamp inclusively, which counts later events in the same truncated period.
+
+        Examples:
+            >>> WithinPredicateConfig(of="hf", start="1d", end="365d").looks_ahead
+            True
+            >>> WithinPredicateConfig(of="hf", start="-30d").looks_ahead  # no end
+            True
+            >>> WithinPredicateConfig(of="hf", end="0d").looks_ahead
+            False
+            >>> WithinPredicateConfig(of="hf", end="0d", truncate="1d").looks_ahead  # later that day
+            True
+            >>> WithinPredicateConfig(of="hf", end="0d", end_inclusive=False, truncate="1d").looks_ahead
+            False
+        """
+        if self.end_offset is None or self.end_offset > timedelta(0):
+            return True
+        return self.end_offset == timedelta(0) and self.end_inclusive and self.truncate is not None
+
+    @property
     def input_predicates(self) -> list[str]:
         return [self.of]
 
@@ -2255,6 +2278,85 @@ class TaskExtractorConfig:
     def __post_init__(self) -> None:
         self._initialize_predicates()
         self._initialize_windows()
+        self._warn_about_look_ahead()
+
+    def look_ahead_sources(self) -> dict[str, list[str]]:
+        """Maps each predicate that can see events after the row it is evaluated at to the ``within``
+        predicates that cause it: the predicate itself, or the ones it is derived from.
+
+        Examples:
+            >>> cfg = TaskExtractorConfig(
+            ...     predicates={
+            ...         "hf": PlainPredicateConfig("HF"),
+            ...         "hf_again": WithinPredicateConfig(of="hf", start="1d", end="365d"),
+            ...         "hf_before": WithinPredicateConfig(of="hf", end="0d", end_inclusive=False),
+            ...         "confirmed": DerivedPredicateConfig("and(hf, hf_again, hf_before)"),
+            ...         "after_confirmed": WithinPredicateConfig(of="confirmed", end="-1d"),
+            ...     },
+            ...     trigger=EventConfig("hf"),
+            ...     windows={},
+            ... )
+            >>> cfg.look_ahead_sources()
+            {'hf_again': ['hf_again'], 'confirmed': ['hf_again'], 'after_confirmed': ['hf_again']}
+        """
+        sources: dict[str, list[str]] = {}
+        for name, predicate in self.derived_predicates.items():
+            found = {name} if getattr(predicate, "looks_ahead", False) else set()
+            for parent in predicate.input_predicates:
+                found.update(sources.get(parent, []))
+            if found:
+                sources[name] = sorted(found)
+        return sources
+
+    def _warn_about_look_ahead(self) -> None:
+        """Warns when a predicate that can see events after the row it is evaluated at (see
+        ``look_ahead_sources``) selects the trigger or is used by a window other than the label window.
+
+        There it makes the cohort depend on data recorded after the event, possibly after the prediction
+        time: label leakage. In the label (the label predicate and the label window) it is expected.
+
+        Examples:
+            >>> import logging, sys
+            >>> handler = logging.StreamHandler(sys.stdout)
+            >>> logger.addHandler(handler)
+            >>> cfg = TaskExtractorConfig(
+            ...     predicates={
+            ...         "hf": PlainPredicateConfig("HF"),
+            ...         "death": PlainPredicateConfig("DEATH"),
+            ...         "hf_again": WithinPredicateConfig(of="hf", start="1d", end="365d"),
+            ...         "confirmed": DerivedPredicateConfig("and(hf, hf_again)"),
+            ...     },
+            ...     trigger=EventConfig("confirmed"),
+            ...     windows={"target": WindowConfig("trigger", "start + 30d", False, True, label="death")},
+            ... )  # doctest: +NORMALIZE_WHITESPACE
+            Predicate 'confirmed' is used by the trigger but can count events after the row it is
+            evaluated at (via the within predicate hf_again). The cohort then depends on data recorded after
+            that event, which leaks the future if it is after the prediction time. Unless intended, end the
+            window at or before the event (end: 0d or earlier; with truncate, end_inclusive: false).
+            >>> logger.removeHandler(handler)
+        """
+        sources = self.look_ahead_sources()
+        if not sources:
+            return
+
+        uses: dict[str, list[str]] = {}
+        for predicate, use in [(self.trigger.predicate, "the trigger"), (self.trigger.until, "the trigger")]:
+            if predicate in sources and use not in uses.get(predicate, []):
+                uses.setdefault(predicate, []).append(use)
+        for name, window in self.windows.items():
+            if name == self.label_window:
+                continue
+            for predicate in sorted(window.referenced_predicates & set(sources)):
+                uses.setdefault(predicate, []).append(f"window '{name}'")
+
+        for predicate, used_by in uses.items():
+            logger.warning(
+                f"Predicate '{predicate}' is used by {', '.join(used_by)} but can count events after the row "
+                f"it is evaluated at (via the within predicate {', '.join(sources[predicate])}). The cohort "
+                "then depends on data recorded after that event, which leaks the future if it is after the "
+                "prediction time. Unless intended, end the window at or before the event (end: 0d or "
+                "earlier; with truncate, end_inclusive: false)."
+            )
 
     @property
     def window_tree(self) -> Node:
