@@ -450,3 +450,95 @@ windows: {}
     )
     assert cfg.predicates["a"].other_cols == {"within": "night"}
     assert cfg.predicates["b"].other_cols == {"within": {"regex": "^ni"}}
+
+
+LOOK_AHEAD_TASK = """
+predicates:
+  hf: {{code: HF}}
+  death: {{code: DEATH}}
+  hf_again: {{within: {{of: hf, {window}}}}}
+  confirmed: {{expr: "and(hf, hf_again)"}}
+trigger: {trigger}
+windows:
+  input:
+    start: null
+    end: trigger
+    start_inclusive: true
+    end_inclusive: true
+    index_timestamp: end
+    has: {input_has}
+  target:
+    start: trigger
+    end: start + 30d
+    start_inclusive: false
+    end_inclusive: true
+    label: {label}
+    has: {target_has}
+"""
+
+
+def _look_ahead_warnings(tmp_path, caplog, **kwargs) -> list[str]:
+    fields = {
+        "window": "start: 1d, end: 365d",
+        "trigger": "hf",
+        "input_has": "{}",
+        "label": "death",
+        "target_has": "{}",
+    }
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="aces.config"):
+        _load(tmp_path, LOOK_AHEAD_TASK.format(**{**fields, **kwargs}))
+    return [r.getMessage() for r in caplog.records if "can count events after" in r.getMessage()]
+
+
+@pytest.mark.parametrize(
+    "kwargs, used_by",
+    [
+        ({"trigger": "confirmed"}, "the trigger"),
+        ({"trigger": "hf_again"}, "the trigger"),
+        ({"input_has": '{confirmed: "(None, 0)"}'}, "window 'input'"),
+        ({"window": "start: -30d", "trigger": "confirmed"}, "the trigger"),  # no end
+        ({"window": "start: -1d, end: 0d, truncate: 1d", "trigger": "confirmed"}, "the trigger"),
+    ],
+)
+def test_look_ahead_warning(tmp_path, caplog, kwargs, used_by):
+    """A within predicate that can see after the event warns when it selects the trigger or is used by a
+    window before the label: the cohort then depends on the future."""
+    (message,) = _look_ahead_warnings(tmp_path, caplog, **kwargs)
+    assert message.startswith(f"Predicate '{kwargs.get('trigger', 'confirmed')}' is used by {used_by}")
+    assert "via the within predicate hf_again" in message
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"label": "confirmed"},  # the label looks ahead by design
+        {"target_has": '{confirmed: "(None, 0)"}'},  # so does the label window
+        {"window": "start: -365d, end: -1d", "trigger": "confirmed"},
+        {"window": "start: null, end: 0d", "trigger": "confirmed"},  # the event's own timestamp is known
+        {"window": "start: -1d, end: 0d, end_inclusive: false, truncate: 1d", "trigger": "confirmed"},
+    ],
+)
+def test_no_look_ahead_warning(tmp_path, caplog, kwargs):
+    assert _look_ahead_warnings(tmp_path, caplog, **kwargs) == []
+
+
+def test_look_ahead_propagates_through_within(tmp_path, caplog):
+    """A backward window over a predicate that looks ahead still looks ahead."""
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="aces.config"):
+        cfg = _load(
+            tmp_path,
+            """
+predicates:
+  hf: {code: HF}
+  hf_again: {within: {of: hf, start: 1d, end: 365d}}
+  confirmed: {expr: "and(hf, hf_again)"}
+  confirmed_before: {within: {of: confirmed, end: -1d}}
+  hf_after_confirmed: {expr: "and(hf, confirmed_before)"}
+trigger: hf_after_confirmed
+windows: {}
+""",
+        )
+    assert cfg.look_ahead_sources()["hf_after_confirmed"] == ["hf_again"]
+    assert "Predicate 'hf_after_confirmed' is used by the trigger" in caplog.text

@@ -193,6 +193,15 @@ Semantics:
    counted by another `within` predicate). Window summaries still list every predicate column; for `within`
    columns, and predicates derived from them, those counts are counts of the rows that exist.
 
+> [!WARNING]
+> A `within` predicate whose window can reach past the event (`end` after `0d`, no `end`, or `end: 0d` inclusive
+> with `truncate`, which counts later events of the same day) looks into the future of the row it is evaluated
+> at, and so does every predicate derived from it, directly or through another `within`. That is expected in the
+> label, but in the trigger or in a window other than the label window it makes the cohort depend on data
+> recorded after the event, possibly after the prediction time. ACES logs a warning when a config does that; end
+> the window at or before the event (`end: 0d` or earlier; with `truncate`, `end_inclusive: false`) unless the
+> look-ahead is intended.
+
 A plain predicate can still filter a MEDS column named `within`, as any other extra column: with `code` present,
 `within: night` or `within: {regex: ...}` is a column filter, not a `within` predicate.
 
