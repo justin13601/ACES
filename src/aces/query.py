@@ -4,15 +4,16 @@ It accepts the configuration file and predicate columns, builds the tree, and re
 """
 
 import logging
+from collections.abc import Iterator
 from datetime import timedelta
 
 import polars as pl
-from bigtree import preorder_iter
+from bigtree import Node, preorder_iter
 
 from .config import EventConfig, TaskExtractorConfig
 from .constraints import check_constraints, check_static_variables
 from .extract_subtree import extract_subtree
-from .types import PRED_CNT_TYPE
+from .types import ANY_EVENT_COLUMN, PRED_CNT_TYPE
 from .utils import log_tree, parse_timedelta
 
 logger = logging.getLogger(__name__)
@@ -21,13 +22,137 @@ logger = logging.getLogger(__name__)
 TRIGGER_GRID_COLUMN = "trigger grid"
 
 
-def add_trigger_grid(trigger: EventConfig, predicates_df: pl.DataFrame) -> pl.DataFrame:
+def _needed_near_trigger(
+    node: Node, offset: timedelta = timedelta(0)
+) -> Iterator[tuple[str, timedelta, timedelta]]:
+    """Yields what must occur at a fixed distance from a trigger time for the trigger to be valid.
+
+    These are the windows of the tree that are reached from the trigger through time spans alone and that need
+    at least one occurrence of a predicate. Windows that end at an event are left out.
+
+    Args:
+        node: The (sub)tree of windows, starting at the trigger.
+        offset: The time from the trigger to ``node``.
+
+    Yields:
+        The predicate column, and the earliest and latest time of its occurrence relative to the trigger.
+
+    Examples:
+        >>> root = Node("trigger")
+        >>> gap = Node("gap.end", endpoint_expr=(True, timedelta(days=2), True), constraints={}, parent=root)
+        >>> _ = Node(
+        ...     "seen.start", endpoint_expr=(True, timedelta(days=-365), True),
+        ...     constraints={"*": (1, None), "death": (None, 0)}, parent=root,
+        ... )
+        >>> _ = Node(
+        ...     "target.end", endpoint_expr=(False, timedelta(days=7), True), constraints={"lab": (2, 5)},
+        ...     parent=gap,
+        ... )
+        >>> _ = Node(
+        ...     "input.start", endpoint_expr=(True, "-_RECORD_START", True), constraints={"lab": (1, None)},
+        ...     parent=root,
+        ... )
+        >>> for predicate, start, end in _needed_near_trigger(root):
+        ...     print(f"{predicate}: day {start.days} to {end.days}")
+        lab: day 2 to 9
+        _ANY_EVENT: day -365 to 0
+    """
+    for child in node.children:
+        size = child.endpoint_expr[1]
+        if not isinstance(size, timedelta):
+            continue
+        for predicate, (at_least, _) in child.constraints.items():
+            if at_least is not None and at_least > 0:
+                column = ANY_EVENT_COLUMN if predicate == "*" else predicate
+                yield column, offset + min(size, timedelta(0)), offset + max(size, timedelta(0))
+        yield from _needed_near_trigger(child, offset + size)
+
+
+def _drop_hopeless_grid_times(
+    grid: pl.DataFrame, predicates_df: pl.DataFrame, window_tree: Node
+) -> pl.DataFrame:
+    """Drops grid times for which a window that needs an event has none.
+
+    ``extract_subtree`` would reject these times too, but only after it has summarized every window for
+    them. A grid that starts at birth, for example, has hundreds of times per subject before the first
+    hospital visit. Each window is taken with both ends included, so a time that is valid is never dropped.
+
+    Args:
+        grid: The grid times (``subject_id``, ``timestamp``).
+        predicates_df: The predicates dataframe the grid was made from.
+        window_tree: The window tree of the task.
+
+    Returns:
+        The rows of ``grid`` that can still be valid.
+
+    Examples:
+        >>> predicates_df = pl.DataFrame({
+        ...     "subject_id": [1, 1, 2],
+        ...     "timestamp": [datetime(1950, 1, 1), datetime(2020, 1, 1), datetime(1950, 1, 1)],
+        ...     "lab": [0, 1, 1],
+        ... })
+        >>> grid = pl.DataFrame({
+        ...     "subject_id": [1, 1, 1, 1, 2],
+        ...     "timestamp": [datetime(1950, 1, 1), datetime(2019, 12, 31), datetime(2020, 1, 1),
+        ...                   datetime(2020, 1, 11), datetime(2020, 1, 11)],
+        ... })
+        >>> root = Node("trigger")
+        >>> _ = Node(
+        ...     "seen.start", endpoint_expr=(True, timedelta(days=-10), True), constraints={"lab": (1, None)},
+        ...     parent=root,
+        ... )
+        >>> _drop_hopeless_grid_times(grid, predicates_df, root)
+        shape: (2, 2)
+        ┌────────────┬─────────────────────┐
+        │ subject_id ┆ timestamp           │
+        │ ---        ┆ ---                 │
+        │ i64        ┆ datetime[μs]        │
+        ╞════════════╪═════════════════════╡
+        │ 1          ┆ 2020-01-01 00:00:00 │
+        │ 1          ┆ 2020-01-11 00:00:00 │
+        └────────────┴─────────────────────┘
+    """
+    before = grid.height
+    time = pl.col("timestamp").cast(predicates_df.schema["timestamp"])
+    for predicate, start, end in dict.fromkeys(_needed_near_trigger(window_tree)):
+        occurrences = (
+            predicates_df.filter(pl.col(predicate) > 0)
+            .select("subject_id", pl.col("timestamp").alias("last occurrence"))
+            .drop_nulls()
+            .sort("last occurrence")
+        )
+        # The last occurrence up to the end of the window: if it lies before the start, the window is empty.
+        grid = (
+            grid.with_columns((time + end).alias("window end"))
+            .sort("window end")
+            .join_asof(
+                occurrences,
+                left_on="window end",
+                right_on="last occurrence",
+                by="subject_id",
+                check_sortedness=False,  # both sides were just sorted by the as-of key
+            )
+            .filter(pl.col("last occurrence") >= time + start)
+            .select("subject_id", "timestamp")
+        )
+    logger.info(
+        f"Skipping {before - grid.height:,} of {before:,} trigger times without a required event nearby."
+    )
+    return grid
+
+
+def add_trigger_grid(
+    trigger: EventConfig, predicates_df: pl.DataFrame, window_tree: Node | None = None
+) -> pl.DataFrame:
     """Marks a row every ``trigger.every`` from each trigger event in a new ``TRIGGER_GRID_COLUMN`` column.
 
     The grid of each ``trigger.predicate`` event starts at the event and runs up to (but excluding) the next
     ``trigger.until`` or ``trigger.predicate`` event, or up to (and including) the end of the subject's record
     if neither follows. Grid times that do not fall on an existing event are added as new rows with all
     predicate counts zero, so they do not change any window's counts.
+
+    With the task's ``window_tree``, grid times that cannot be valid because a window at a fixed distance from
+    them lacks a required event are left out from the start. This changes the running time, not the result.
 
     Examples:
         >>> predicates_df = pl.DataFrame({
@@ -99,8 +224,10 @@ def add_trigger_grid(trigger: EventConfig, predicates_df: pl.DataFrame) -> pl.Da
         .explode("timestamp")
         .filter(pl.col(stop_col).is_null() | (pl.col("timestamp") < pl.col(stop_col)))
         .select("subject_id", "timestamp")
-        .with_columns(pl.lit(1, dtype=PRED_CNT_TYPE).alias(TRIGGER_GRID_COLUMN))
     )
+    if window_tree is not None:
+        grid = _drop_hopeless_grid_times(grid, predicates_df, window_tree)
+    grid = grid.with_columns(pl.lit(1, dtype=PRED_CNT_TYPE).alias(TRIGGER_GRID_COLUMN))
 
     return (
         pl.concat([predicates_df, grid], how="diagonal_relaxed")
@@ -255,7 +382,7 @@ def query(cfg: TaskExtractorConfig, predicates_df: pl.DataFrame) -> pl.DataFrame
     trigger_column = cfg.trigger.predicate
     if cfg.trigger.every:
         logger.info(f"Adding a trigger time every {cfg.trigger.every} from each '{trigger_column}' event...")
-        predicates_df = add_trigger_grid(cfg.trigger, predicates_df)
+        predicates_df = add_trigger_grid(cfg.trigger, predicates_df, cfg.window_tree)
         trigger_column = TRIGGER_GRID_COLUMN
 
     logger.info("Identifying possible trigger nodes based on the specified trigger event...")
